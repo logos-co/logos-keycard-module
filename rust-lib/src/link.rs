@@ -185,6 +185,53 @@ impl Drop for PcscLink {
     }
 }
 
+/// Linux: the pcsc-lite client must speak the protocol of the host's pcscd, and only the host's
+/// own client library is sure to. The package carries pcsc-lite's redirecting `libpcsclite.so.1`,
+/// which loads its real library on the first call, from `LIBPCSCLITE_DELEGATE` when set, else
+/// from the path it was built with: a /nix/store path that most machines don't have, and on those
+/// that do, possibly a newer client than their pcscd accepts (2.3.0 against Ubuntu 24.04's
+/// 2.0.3: SCARD_E_SERVICE_STOPPED, so no readers). Point it at the host's library before the
+/// first call. A value someone already set wins; with no host library (NixOS), nothing changes.
+#[cfg(all(feature = "pcsc", target_os = "linux"))]
+fn use_host_pcsclite() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("LIBPCSCLITE_DELEGATE").is_some() {
+            return;
+        }
+        if let Some(lib) = host_pcsclite(|p| p.is_file()) {
+            // Set once, before any PC/SC call, while the context mutex is held.
+            std::env::set_var("LIBPCSCLITE_DELEGATE", lib);
+        }
+    });
+}
+
+/// The host's pcsc-lite client: its real library where the distro splits it out like the
+/// package does, else its `libpcsclite.so.1`, in the usual library directories.
+#[cfg(target_os = "linux")]
+#[cfg_attr(not(feature = "pcsc"), allow(dead_code))]
+fn host_pcsclite(exists: impl Fn(&std::path::Path) -> bool) -> Option<std::path::PathBuf> {
+    #[cfg(target_arch = "x86_64")]
+    const TRIPLET: &str = "x86_64-linux-gnu";
+    #[cfg(target_arch = "aarch64")]
+    const TRIPLET: &str = "aarch64-linux-gnu";
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const TRIPLET: &str = "";
+
+    let mut dirs = Vec::new();
+    if !TRIPLET.is_empty() {
+        dirs.push(format!("/usr/lib/{TRIPLET}"));
+        dirs.push(format!("/lib/{TRIPLET}"));
+    }
+    for d in ["/usr/lib64", "/usr/lib", "/lib64", "/lib"] {
+        dirs.push(d.to_string());
+    }
+    ["libpcsclite_real.so.1", "libpcsclite.so.1"]
+        .iter()
+        .flat_map(|name| dirs.iter().map(move |d| std::path::Path::new(d).join(name)))
+        .find(|p| exists(p))
+}
+
 /// The smart-card readers PC/SC knows: pcscd on Linux, the system's service elsewhere.
 #[cfg(feature = "pcsc")]
 pub struct Pcsc {
@@ -207,6 +254,8 @@ impl Pcsc {
         let mut guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..2 {
             if guard.is_none() {
+                #[cfg(target_os = "linux")]
+                use_host_pcsclite();
                 *guard = Some(
                     pcsc::Context::establish(pcsc::Scope::User)
                         .map_err(|e| format!("PC/SC: {e}"))?,
@@ -297,5 +346,28 @@ pub fn from_env() -> Box<dyn Readers> {
         _ => Box::new(Pcsc::new()),
         #[cfg(not(feature = "pcsc"))]
         _ => Box::new(Simulator::new("")),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod host_pcsclite_tests {
+    use super::host_pcsclite;
+    use std::path::{Path, PathBuf};
+
+    fn on(files: &[String]) -> Option<PathBuf> {
+        host_pcsclite(|p| files.iter().any(|f| Path::new(f) == p))
+    }
+
+    #[test]
+    fn picks_the_host_client() {
+        let triplet = if cfg!(target_arch = "aarch64") { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" };
+        // Debian/Ubuntu: one client library in the multiarch directory.
+        let ubuntu = format!("/usr/lib/{triplet}/libpcsclite.so.1");
+        assert_eq!(on(&[ubuntu.clone()]), Some(PathBuf::from(&ubuntu)));
+        // A distro that splits it like the package does: the real library, not the redirect.
+        let split = ["/usr/lib/libpcsclite.so.1".to_string(), "/usr/lib/libpcsclite_real.so.1".to_string()];
+        assert_eq!(on(&split), Some(PathBuf::from("/usr/lib/libpcsclite_real.so.1")));
+        // NixOS: none, so the package's own default stays.
+        assert_eq!(on(&[]), None);
     }
 }
