@@ -45,7 +45,8 @@ pub trait KeycardModule: Send + Sync + 'static {
     fn cards(&self) -> String;
     /// Every connected reader, empty or not, and why there may be none:
     /// `{ ok, readers: [{ reader, card }], service, os: { id, idLike } }`. `service` is `ok`,
-    /// `not_installed` (Linux: no pcsc-lite on the host) or `not_running` (no pcscd answers).
+    /// `not_installed` (Linux: no pcsc-lite on the host), `not_running` (no pcscd answers) or
+    /// `not_allowed` (pcscd refuses this process: not started from the active desktop session).
     fn readers(&self) -> String;
     /// Physical card administration; see README for the strict action schema. Secrets are transient.
     fn administer(&self, params_json: String) -> String;

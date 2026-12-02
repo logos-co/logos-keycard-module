@@ -149,7 +149,8 @@ For the Keycard's app:
   card refused because Keycard didn't sign it.
 - `readers`: every connected reader, `{ ok, readers: [{ reader, card }], service, os }`, so an empty
   reader can be told from no reader. `service` says why there may be none: `ok`, `not_installed`
-  (Linux: no pcsc-lite on the host) or `not_running` (no pcscd answers); `os` is `{ id, idLike }`
+  (Linux: no pcsc-lite on the host), `not_running` (no pcscd answers) or `not_allowed` (pcscd
+  refuses the process: polkit allows only the active desktop session); `os` is `{ id, idLike }`
   from /etc/os-release, for the install command. `pukRetries` needs a secure channel: `administer`'s `status` gives it.
 - `add_accounts`: `{ families, chain?, account?, label?, reader?, cardId?, pin }` → `{ ok, job }`, once the PIN
   is verified. `chain` is `main` or `test`, `test` by default; `reader` is needed only when more

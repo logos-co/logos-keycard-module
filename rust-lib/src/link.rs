@@ -82,6 +82,9 @@ pub enum Service {
     NotInstalled,
     /// The client is there but no pcscd answers: not installed, or not running.
     NotRunning,
+    /// pcscd answers but refuses this process (polkit's access_pcsc): Basecamp wasn't started
+    /// from the active desktop session, e.g. over SSH or as a background service.
+    NotAllowed,
 }
 
 impl Service {
@@ -90,6 +93,7 @@ impl Service {
             Service::Ok => "ok",
             Service::NotInstalled => "not_installed",
             Service::NotRunning => "not_running",
+            Service::NotAllowed => "not_allowed",
         }
     }
 }
@@ -268,6 +272,8 @@ fn host_pcsclite(exists: impl Fn(&std::path::Path) -> bool) -> Option<std::path:
 const NOT_INSTALLED: &str = "PC/SC: pcsc-lite is not installed";
 #[cfg(feature = "pcsc")]
 const NOT_RUNNING: &str = "PC/SC: the smart-card service is not running";
+#[cfg(feature = "pcsc")]
+const NOT_ALLOWED: &str = "PC/SC: the smart-card service refused this process";
 
 /// The smart-card readers PC/SC knows: pcscd on Linux, the system's service elsewhere.
 #[cfg(feature = "pcsc")]
@@ -296,6 +302,7 @@ impl Pcsc {
             Ok(_) => Service::Ok,
             Err(e) if e == NOT_INSTALLED => Service::NotInstalled,
             Err(e) if e == NOT_RUNNING => Service::NotRunning,
+            Err(e) if e == NOT_ALLOWED => Service::NotAllowed,
             // Another error (a card, a reader) says the service itself answered.
             Err(_) => Service::Ok,
         };
@@ -319,6 +326,7 @@ impl Pcsc {
                     Err(pcsc::Error::NoService) | Err(pcsc::Error::ServiceStopped) => {
                         return Err(NOT_RUNNING.into())
                     }
+                    Err(pcsc::Error::SecurityViolation) => return Err(NOT_ALLOWED.into()),
                     Err(e) => return Err(format!("PC/SC: {e}")),
                 });
             }
@@ -326,6 +334,10 @@ impl Pcsc {
                 Err(pcsc::Error::InvalidHandle)
                 | Err(pcsc::Error::NoService)
                 | Err(pcsc::Error::ServiceStopped) => *guard = None,
+                Err(pcsc::Error::SecurityViolation) => {
+                    *guard = None;
+                    return Err(NOT_ALLOWED.into());
+                }
                 other => return other.map_err(|e| format!("PC/SC: {e}")),
             }
         }
@@ -451,5 +463,6 @@ mod service_tests {
         assert_eq!(Service::Ok.as_str(), "ok");
         assert_eq!(Service::NotInstalled.as_str(), "not_installed");
         assert_eq!(Service::NotRunning.as_str(), "not_running");
+        assert_eq!(Service::NotAllowed.as_str(), "not_allowed");
     }
 }
