@@ -163,6 +163,10 @@
           src = ./.;
           configFile = ./metadata.json;
           flakeInputs = inputs;
+          # NixOS has no library directory to find pcsc-lite in: the client to fall back to there.
+          rustEnv = lib.optionalAttrs (lib.hasSuffix "-linux" system) {
+            KEYCARD_NIX_PCSCLITE = "${lib.getLib nixpkgs.legacyPackages.${system}.pcsclite}/lib/libpcsclite_real.so.1";
+          };
         }).packages.${system}
         // lib.optionalAttrs (builtins.elem system systems) {
           simulator = simulator system;

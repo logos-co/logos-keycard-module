@@ -33,11 +33,14 @@ sha3 = "0.10"
 zeroize = "1"
 getrandom = "0.2"
 bip39 = { version = "2", features = ["zeroize"] }
-# Smart-card readers: pcsc-lite on Linux, PCSC.framework on macOS, winscard.dll on Windows.
+# Smart-card readers: the host's pcsc-lite on Linux (src/host_pcsc.rs), PCSC.framework on macOS, winscard.dll on Windows.
 pcsc = { version = "2", optional = true }
 
 # Staged by the builder as a sibling crate; optional so cargo test builds the core without it.
 logos-rust-sdk = { path = "../logos-rust-sdk-src", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 logos-signer-interface = { git = "https://github.com/logos-co/logos-signer-interface", rev = "c783c63725a647d49a8da859ff9de76905788321", features = ["mock", "conformance"] }
@@ -45,6 +48,6 @@ logos-signer-interface = { git = "https://github.com/logos-co/logos-signer-inter
 [features]
 default = ["logos_module", "pcsc"]
 logos_module = ["dep:logos-rust-sdk"]
-pcsc = ["dep:pcsc"]
+pcsc = ["dep:pcsc", "dep:libc"]
 # Personalises a simulated card for the tests: its identity, PIN and keys.
 simulator = []

@@ -80,6 +80,8 @@ pub enum Service {
     /// Linux: no pcsc-lite client library on the host. The module uses the host's, never one of
     /// its own, so its protocol matches the host's pcscd and it gets the distro's security fixes.
     NotInstalled,
+    /// Linux: the host's client is there but doesn't load, e.g. only a 32-bit one.
+    NotLoadable,
     /// The client is there but no pcscd answers: not installed, or not running.
     NotRunning,
     /// pcscd answers but refuses this process (polkit's access_pcsc): Basecamp wasn't started
@@ -92,6 +94,7 @@ impl Service {
         match self {
             Service::Ok => "ok",
             Service::NotInstalled => "not_installed",
+            Service::NotLoadable => "not_loadable",
             Service::NotRunning => "not_running",
             Service::NotAllowed => "not_allowed",
         }
@@ -214,72 +217,10 @@ impl Drop for PcscLink {
     }
 }
 
-/// Linux: the module talks to pcscd through the host's own pcsc-lite client, never one it
-/// carries. The client must speak the protocol of the host's pcscd, which only the host's own
-/// library is sure to (pcsc-lite 2.3.0 against Ubuntu 24.04's pcscd 2.0.3 fails with
-/// SCARD_E_SERVICE_STOPPED), and the distro keeps it patched.
-///
-/// The package still links pcsc-lite's redirecting `libpcsclite.so.1`, which loads the real
-/// client on the first call from `LIBPCSCLITE_DELEGATE`, else from the /nix/store path it was
-/// built with. Point it at the host's library before that call. A value someone already set
-/// wins. Without a host library this returns false and no PC/SC call is made, so the redirect
-/// never falls back to the store path.
-///
-/// Not cached while missing: someone who installs pcsc-lite while Basecamp runs gets their
-/// readers on the next look, since the redirect hasn't loaded anything yet.
-#[cfg(all(feature = "pcsc", target_os = "linux"))]
-fn use_host_pcsclite() -> bool {
-    if std::env::var_os("LIBPCSCLITE_DELEGATE").is_some_and(|v| !v.is_empty()) {
-        return true;
-    }
-    match host_pcsclite(|p| p.is_file()) {
-        Some(lib) => {
-            // Set once before the first PC/SC call while the context mutex is held.
-            // Note: POSIX setenv is not thread-safe against concurrent getenv in other host
-            // threads; a future cleanup should dlopen the host library directly instead of
-            // relying on pcsc-lite's redirector.
-            std::env::set_var("LIBPCSCLITE_DELEGATE", lib);
-            true
-        }
-        None => false,
-    }
-}
-
-/// The host's pcsc-lite client: its real library where the distro splits it out like the
-/// package does, else its `libpcsclite.so.1`, in the usual library directories.
-#[cfg(target_os = "linux")]
-#[cfg_attr(not(feature = "pcsc"), allow(dead_code))]
-fn host_pcsclite(exists: impl Fn(&std::path::Path) -> bool) -> Option<std::path::PathBuf> {
-    #[cfg(target_arch = "x86_64")]
-    const TRIPLET: &str = "x86_64-linux-gnu";
-    #[cfg(target_arch = "aarch64")]
-    const TRIPLET: &str = "aarch64-linux-gnu";
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    const TRIPLET: &str = "";
-
-    let mut dirs = Vec::new();
-    if !TRIPLET.is_empty() {
-        dirs.push(format!("/usr/lib/{TRIPLET}"));
-        dirs.push(format!("/lib/{TRIPLET}"));
-    }
-    for d in ["/usr/lib64", "/usr/lib", "/lib64", "/lib", "/run/current-system/sw/lib"] {
-        dirs.push(d.to_string());
-    }
-    // Search directories in priority order (64-bit / multiarch first) so a 32-bit
-    // libpcsclite_real.so.1 in /usr/lib cannot shadow a 64-bit libpcsclite.so.1 in /usr/lib64.
-    dirs.iter()
-        .flat_map(|d| {
-            ["libpcsclite_real.so.1", "libpcsclite.so.1"]
-                .iter()
-                .map(move |name| std::path::Path::new(d).join(name))
-        })
-        .find(|p| exists(p))
-}
-
 #[cfg(feature = "pcsc")]
 enum PcscErr {
     #[cfg(target_os = "linux")]
-    NotInstalled,
+    NoClient(crate::host_pcsc::Missing),
     NotRunning,
     NotAllowed,
     Other(pcsc::Error),
@@ -290,7 +231,11 @@ impl PcscErr {
     fn service(&self) -> Service {
         match self {
             #[cfg(target_os = "linux")]
-            PcscErr::NotInstalled => Service::NotInstalled,
+            PcscErr::NoClient(crate::host_pcsc::Missing::NotInstalled) => Service::NotInstalled,
+            #[cfg(target_os = "linux")]
+            PcscErr::NoClient(crate::host_pcsc::Missing::NotLoadable) => Service::NotLoadable,
+            // Windows runs its service only while a reader is plugged in: this is no reader.
+            PcscErr::NotRunning if cfg!(windows) => Service::Ok,
             PcscErr::NotRunning => Service::NotRunning,
             PcscErr::NotAllowed => Service::NotAllowed,
             // Another error (a card, a reader) says the service itself answered.
@@ -301,7 +246,13 @@ impl PcscErr {
     fn message(&self) -> String {
         match self {
             #[cfg(target_os = "linux")]
-            PcscErr::NotInstalled => "PC/SC: pcsc-lite is not installed".into(),
+            PcscErr::NoClient(crate::host_pcsc::Missing::NotInstalled) => {
+                "PC/SC: pcsc-lite is not installed".into()
+            }
+            #[cfg(target_os = "linux")]
+            PcscErr::NoClient(crate::host_pcsc::Missing::NotLoadable) => {
+                "PC/SC: the system's pcsc-lite library can't be loaded".into()
+            }
             PcscErr::NotRunning => "PC/SC: the smart-card service is not running".into(),
             PcscErr::NotAllowed => "PC/SC: the smart-card service refused this process".into(),
             PcscErr::Other(e) => format!("PC/SC: {e}"),
@@ -348,9 +299,7 @@ impl Pcsc {
         for _ in 0..2 {
             if guard.is_none() {
                 #[cfg(target_os = "linux")]
-                if !use_host_pcsclite() {
-                    return Err(PcscErr::NotInstalled);
-                }
+                crate::host_pcsc::load().map_err(PcscErr::NoClient)?;
                 *guard = Some(match pcsc::Context::establish(pcsc::Scope::User) {
                     Ok(c) => c,
                     Err(pcsc::Error::NoService) | Err(pcsc::Error::ServiceStopped) => {
@@ -364,10 +313,7 @@ impl Pcsc {
                 Err(pcsc::Error::InvalidHandle)
                 | Err(pcsc::Error::NoService)
                 | Err(pcsc::Error::ServiceStopped) => *guard = None,
-                Err(pcsc::Error::SecurityViolation) => {
-                    *guard = None;
-                    return Err(PcscErr::NotAllowed);
-                }
+                // A SecurityViolation here is about one card (polkit's access_card), not the service.
                 other => return other.map_err(PcscErr::Other),
             }
         }
@@ -456,40 +402,6 @@ pub fn from_env() -> Box<dyn Readers> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod host_pcsclite_tests {
-    use super::host_pcsclite;
-    use std::path::{Path, PathBuf};
-
-    fn on(files: &[String]) -> Option<PathBuf> {
-        host_pcsclite(|p| files.iter().any(|f| Path::new(f) == p))
-    }
-
-    #[test]
-    fn picks_the_host_client() {
-        let triplet = if cfg!(target_arch = "aarch64") { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" };
-        // Debian/Ubuntu: one client library in the multiarch directory.
-        let ubuntu = format!("/usr/lib/{triplet}/libpcsclite.so.1");
-        assert_eq!(on(&[ubuntu.clone()]), Some(PathBuf::from(&ubuntu)));
-        // A distro that splits it like the package does: the real library, not the redirect.
-        let split = ["/usr/lib/libpcsclite.so.1".to_string(), "/usr/lib/libpcsclite_real.so.1".to_string()];
-        assert_eq!(on(&split), Some(PathBuf::from("/usr/lib/libpcsclite_real.so.1")));
-        // 64-bit /usr/lib64 takes precedence over a 32-bit /usr/lib/libpcsclite_real.so.1.
-        let multilib = [
-            "/usr/lib64/libpcsclite.so.1".to_string(),
-            "/usr/lib/libpcsclite_real.so.1".to_string(),
-        ];
-        assert_eq!(on(&multilib), Some(PathBuf::from("/usr/lib64/libpcsclite.so.1")));
-        // NixOS: the system profile.
-        assert_eq!(
-            on(&["/run/current-system/sw/lib/libpcsclite.so.1".to_string()]),
-            Some(PathBuf::from("/run/current-system/sw/lib/libpcsclite.so.1"))
-        );
-        // None: not installed. The module then makes no PC/SC call at all.
-        assert_eq!(on(&[]), None);
-    }
-}
-
 #[cfg(test)]
 mod service_tests {
     use super::Service;
@@ -498,7 +410,22 @@ mod service_tests {
     fn service_names_are_the_api() {
         assert_eq!(Service::Ok.as_str(), "ok");
         assert_eq!(Service::NotInstalled.as_str(), "not_installed");
+        assert_eq!(Service::NotLoadable.as_str(), "not_loadable");
         assert_eq!(Service::NotRunning.as_str(), "not_running");
         assert_eq!(Service::NotAllowed.as_str(), "not_allowed");
+    }
+
+    #[cfg(feature = "pcsc")]
+    #[test]
+    fn a_stopped_service_is_no_reader_on_windows_only() {
+        let stopped = super::PcscErr::NotRunning.service();
+        let want = if cfg!(windows) {
+            Service::Ok
+        } else {
+            Service::NotRunning
+        };
+        assert_eq!(stopped, want);
+        let card = super::PcscErr::Other(pcsc::Error::SecurityViolation);
+        assert_eq!(card.service(), Service::Ok);
     }
 }

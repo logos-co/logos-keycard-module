@@ -1077,7 +1077,7 @@ impl KeycardSigner {
     }
 
     /// The smart-card service as the last look at the readers found it: `ok`, `not_installed`
-    /// (no pcsc-lite on a Linux host), `not_running` (no pcscd answers) or `not_allowed`.
+    /// (no pcsc-lite on a Linux host), `not_loadable` (its library doesn't load), `not_running` (no pcscd answers) or `not_allowed`.
     pub fn reader_service(&self) -> &'static str {
         self.s.readers.service().as_str()
     }

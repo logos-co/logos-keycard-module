@@ -9,6 +9,8 @@ pub mod accounts;
 pub mod admin;
 pub mod answers;
 pub mod card;
+#[cfg(all(feature = "pcsc", target_os = "linux"))]
+mod host_pcsc;
 pub mod link;
 pub mod signer;
 #[cfg(feature = "simulator")]

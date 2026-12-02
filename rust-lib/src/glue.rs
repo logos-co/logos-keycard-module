@@ -44,8 +44,9 @@ pub trait KeycardModule: Send + Sync + 'static {
     /// `{ ok, cards: [{ reader, version?, initialized?, keyUid?, secureChannel?, pinRetries?, taproot?, identity?, trustedByPerson?, paired, error?, untrusted? }] }`.
     fn cards(&self) -> String;
     /// Every connected reader, empty or not, and why there may be none:
-    /// `{ ok, readers: [{ reader, card }], service, os: { platform, id, idLike } }`. `service` is
-    /// `ok`, `not_installed` (Linux: no pcsc-lite on the host), `not_running` (no pcscd answers) or
+    /// `{ ok, readers: [{ reader, card }], service, os: { platform, id, idLike, ostree } }`. `service` is
+    /// `ok`, `not_installed` (Linux: no pcsc-lite on the host), `not_loadable` (Linux: its library doesn't
+    /// load), `not_running` (no pcscd answers) or
     /// `not_allowed` (pcscd refuses this process: not started from the active desktop session).
     fn readers(&self) -> String;
     /// Physical card administration; see README for the strict action schema. Secrets are transient.
@@ -662,7 +663,7 @@ pub extern "Rust" fn logos_module_install() {
     install::<KeycardModuleImpl>();
 }
 
-/// The host's platform and (on Linux) distro from /etc/os-release: `{ platform, id, idLike }`.
+/// The host's platform and (on Linux) distro from /etc/os-release: `{ platform, id, idLike, ostree }`.
 fn host_os() -> &'static serde_json::Value {
     static OS: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
         let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
@@ -676,6 +677,8 @@ fn host_os() -> &'static serde_json::Value {
             "platform": std::env::consts::OS,
             "id": field("ID"),
             "idLike": field("ID_LIKE"),
+            // Packages aren't installed the distro's usual way there (Silverblue, Bazzite).
+            "ostree": std::path::Path::new("/run/ostree-booted").exists(),
         })
     });
     &OS
