@@ -150,8 +150,9 @@ For the Keycard's app:
 - `readers`: every connected reader, `{ ok, readers: [{ reader, card }], service, os }`, so an empty
   reader can be told from no reader. `service` says why there may be none: `ok`, `not_installed`
   (Linux: no pcsc-lite on the host), `not_running` (no pcscd answers) or `not_allowed` (pcscd
-  refuses the process: polkit allows only the active desktop session); `os` is `{ id, idLike }`
-  from /etc/os-release, for the install command. `pukRetries` needs a secure channel: `administer`'s `status` gives it.
+  refuses the process: polkit allows only the active desktop session); `os` is
+  `{ platform, id, idLike }` (`platform` from `std::env::consts::OS`, `id`/`idLike` from
+  /etc/os-release on Linux), for the install command. `pukRetries` needs a secure channel: `administer`'s `status` gives it.
 - `add_accounts`: `{ families, chain?, account?, label?, reader?, cardId?, pin }` → `{ ok, job }`, once the PIN
   is verified. `chain` is `main` or `test`, `test` by default; `reader` is needed only when more
   than one holds a Keycard. `cardId` optionally pins the physical identity and is checked before PIN verification.

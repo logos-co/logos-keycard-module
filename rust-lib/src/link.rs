@@ -229,12 +229,15 @@ impl Drop for PcscLink {
 /// readers on the next look, since the redirect hasn't loaded anything yet.
 #[cfg(all(feature = "pcsc", target_os = "linux"))]
 fn use_host_pcsclite() -> bool {
-    if std::env::var_os("LIBPCSCLITE_DELEGATE").is_some() {
+    if std::env::var_os("LIBPCSCLITE_DELEGATE").is_some_and(|v| !v.is_empty()) {
         return true;
     }
     match host_pcsclite(|p| p.is_file()) {
         Some(lib) => {
-            // Set once (it is then set), before any PC/SC call, while the context mutex is held.
+            // Set once before the first PC/SC call while the context mutex is held.
+            // Note: POSIX setenv is not thread-safe against concurrent getenv in other host
+            // threads; a future cleanup should dlopen the host library directly instead of
+            // relying on pcsc-lite's redirector.
             std::env::set_var("LIBPCSCLITE_DELEGATE", lib);
             true
         }
@@ -262,18 +265,49 @@ fn host_pcsclite(exists: impl Fn(&std::path::Path) -> bool) -> Option<std::path:
     for d in ["/usr/lib64", "/usr/lib", "/lib64", "/lib", "/run/current-system/sw/lib"] {
         dirs.push(d.to_string());
     }
-    ["libpcsclite_real.so.1", "libpcsclite.so.1"]
-        .iter()
-        .flat_map(|name| dirs.iter().map(move |d| std::path::Path::new(d).join(name)))
+    // Search directories in priority order (64-bit / multiarch first) so a 32-bit
+    // libpcsclite_real.so.1 in /usr/lib cannot shadow a 64-bit libpcsclite.so.1 in /usr/lib64.
+    dirs.iter()
+        .flat_map(|d| {
+            ["libpcsclite_real.so.1", "libpcsclite.so.1"]
+                .iter()
+                .map(move |name| std::path::Path::new(d).join(name))
+        })
         .find(|p| exists(p))
 }
 
 #[cfg(feature = "pcsc")]
-const NOT_INSTALLED: &str = "PC/SC: pcsc-lite is not installed";
+enum PcscErr {
+    #[cfg(target_os = "linux")]
+    NotInstalled,
+    NotRunning,
+    NotAllowed,
+    Other(pcsc::Error),
+}
+
 #[cfg(feature = "pcsc")]
-const NOT_RUNNING: &str = "PC/SC: the smart-card service is not running";
-#[cfg(feature = "pcsc")]
-const NOT_ALLOWED: &str = "PC/SC: the smart-card service refused this process";
+impl PcscErr {
+    fn service(&self) -> Service {
+        match self {
+            #[cfg(target_os = "linux")]
+            PcscErr::NotInstalled => Service::NotInstalled,
+            PcscErr::NotRunning => Service::NotRunning,
+            PcscErr::NotAllowed => Service::NotAllowed,
+            // Another error (a card, a reader) says the service itself answered.
+            PcscErr::Other(_) => Service::Ok,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            #[cfg(target_os = "linux")]
+            PcscErr::NotInstalled => "PC/SC: pcsc-lite is not installed".into(),
+            PcscErr::NotRunning => "PC/SC: the smart-card service is not running".into(),
+            PcscErr::NotAllowed => "PC/SC: the smart-card service refused this process".into(),
+            PcscErr::Other(e) => format!("PC/SC: {e}"),
+        }
+    }
+}
 
 /// The smart-card readers PC/SC knows: pcscd on Linux, the system's service elsewhere.
 #[cfg(feature = "pcsc")]
@@ -300,34 +334,30 @@ impl Pcsc {
         let r = self.with_ctx_inner(f);
         let state = match &r {
             Ok(_) => Service::Ok,
-            Err(e) if e == NOT_INSTALLED => Service::NotInstalled,
-            Err(e) if e == NOT_RUNNING => Service::NotRunning,
-            Err(e) if e == NOT_ALLOWED => Service::NotAllowed,
-            // Another error (a card, a reader) says the service itself answered.
-            Err(_) => Service::Ok,
+            Err(e) => e.service(),
         };
         *self.service.lock().unwrap_or_else(|e| e.into_inner()) = state;
-        r
+        r.map_err(|e| e.message())
     }
 
     fn with_ctx_inner<T>(
         &self,
         f: impl Fn(&pcsc::Context) -> Result<T, pcsc::Error>,
-    ) -> Result<T, String> {
+    ) -> Result<T, PcscErr> {
         let mut guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..2 {
             if guard.is_none() {
                 #[cfg(target_os = "linux")]
                 if !use_host_pcsclite() {
-                    return Err(NOT_INSTALLED.into());
+                    return Err(PcscErr::NotInstalled);
                 }
                 *guard = Some(match pcsc::Context::establish(pcsc::Scope::User) {
                     Ok(c) => c,
                     Err(pcsc::Error::NoService) | Err(pcsc::Error::ServiceStopped) => {
-                        return Err(NOT_RUNNING.into())
+                        return Err(PcscErr::NotRunning)
                     }
-                    Err(pcsc::Error::SecurityViolation) => return Err(NOT_ALLOWED.into()),
-                    Err(e) => return Err(format!("PC/SC: {e}")),
+                    Err(pcsc::Error::SecurityViolation) => return Err(PcscErr::NotAllowed),
+                    Err(e) => return Err(PcscErr::Other(e)),
                 });
             }
             match f(guard.as_ref().expect("just made")) {
@@ -336,12 +366,12 @@ impl Pcsc {
                 | Err(pcsc::Error::ServiceStopped) => *guard = None,
                 Err(pcsc::Error::SecurityViolation) => {
                     *guard = None;
-                    return Err(NOT_ALLOWED.into());
+                    return Err(PcscErr::NotAllowed);
                 }
-                other => return other.map_err(|e| format!("PC/SC: {e}")),
+                other => return other.map_err(PcscErr::Other),
             }
         }
-        Err(NOT_RUNNING.into())
+        Err(PcscErr::NotRunning)
     }
 }
 
@@ -444,6 +474,12 @@ mod host_pcsclite_tests {
         // A distro that splits it like the package does: the real library, not the redirect.
         let split = ["/usr/lib/libpcsclite.so.1".to_string(), "/usr/lib/libpcsclite_real.so.1".to_string()];
         assert_eq!(on(&split), Some(PathBuf::from("/usr/lib/libpcsclite_real.so.1")));
+        // 64-bit /usr/lib64 takes precedence over a 32-bit /usr/lib/libpcsclite_real.so.1.
+        let multilib = [
+            "/usr/lib64/libpcsclite.so.1".to_string(),
+            "/usr/lib/libpcsclite_real.so.1".to_string(),
+        ];
+        assert_eq!(on(&multilib), Some(PathBuf::from("/usr/lib64/libpcsclite.so.1")));
         // NixOS: the system profile.
         assert_eq!(
             on(&["/run/current-system/sw/lib/libpcsclite.so.1".to_string()]),
