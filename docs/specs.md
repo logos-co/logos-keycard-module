@@ -147,8 +147,10 @@ For the Keycard's app:
   `secureChannel` is 1 for a 3.x card and 2 for a 4.0 one; only a 4.0 card tells `pinRetries`
   before its PIN. `identity` is a 4.0 card's identity key; `untrusted` is the identity key of a
   card refused because Keycard didn't sign it.
-- `readers`: every connected reader, `{ ok, readers: [{ reader, card }] }`, so an empty reader can
-  be told from no reader. `pukRetries` needs a secure channel: `administer`'s `status` gives it.
+- `readers`: every connected reader, `{ ok, readers: [{ reader, card }], service, os }`, so an empty
+  reader can be told from no reader. `service` says why there may be none: `ok`, `not_installed`
+  (Linux: no pcsc-lite on the host) or `not_running` (no pcscd answers); `os` is `{ id, idLike }`
+  from /etc/os-release, for the install command. `pukRetries` needs a secure channel: `administer`'s `status` gives it.
 - `add_accounts`: `{ families, chain?, account?, label?, reader?, cardId?, pin }` → `{ ok, job }`, once the PIN
   is verified. `chain` is `main` or `test`, `test` by default; `reader` is needed only when more
   than one holds a Keycard. `cardId` optionally pins the physical identity and is checked before PIN verification.
@@ -218,8 +220,11 @@ The tests check, with `KEYCARD_SIMULATOR` naming a 4.0 card and `KEYCARD_SIMULAT
 ## Platforms
 
 - **macOS:** `PCSC.framework`.
-- **Linux:** pcsc-lite's client library, talking to `pcscd`, which must be running, with the
-  reader's driver (`ccid` for most).
+- **Linux:** the host's pcsc-lite client library, talking to `pcscd`, which must be running, with
+  the reader's driver (`ccid` for most). The module uses the host's library, never one it carries:
+  only that one is sure to speak the host pcscd's protocol, and the distro keeps it patched. Without
+  it, `readers` says `not_installed`; the user installs it (`pcscd` on Debian and Ubuntu,
+  `pcsc-lite` and `ccid` on Fedora and Arch, then `systemctl enable --now pcscd.socket`).
 - **Windows:** `winscard.dll`, on `nix-bundle-lgx`'s system-DLL list.
 
 ## Build and test

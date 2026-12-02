@@ -1064,6 +1064,12 @@ impl KeycardSigner {
         lock(&self.s.cards).clone()
     }
 
+    /// The smart-card service as the last look at the readers found it: `ok`, `not_installed`
+    /// (no pcsc-lite on a Linux host) or `not_running` (no pcscd answers).
+    pub fn reader_service(&self) -> &'static str {
+        self.s.readers.service().as_str()
+    }
+
     /// Every connected reader, and whether it holds a card: `[{ reader, card }]`.
     pub fn readers(&self) -> Vec<serde_json::Value> {
         self.s.refresh_if_idle();
