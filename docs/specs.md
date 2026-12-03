@@ -147,8 +147,14 @@ For the Keycard's app:
   `secureChannel` is 1 for a 3.x card and 2 for a 4.0 one; only a 4.0 card tells `pinRetries`
   before its PIN. `identity` is a 4.0 card's identity key; `untrusted` is the identity key of a
   card refused because Keycard didn't sign it.
-- `readers`: every connected reader, `{ ok, readers: [{ reader, card }] }`, so an empty reader can
-  be told from no reader. `pukRetries` needs a secure channel: `administer`'s `status` gives it.
+- `readers`: every connected reader, `{ ok, readers: [{ reader, card }], service, os }`, so an empty
+  reader can be told from no reader. `service` says why there may be none: `ok`, `not_installed`
+  (Linux: no pcsc-lite on the host), `not_loadable` (Linux: its library is there but doesn't load),
+  `not_running` (no pcscd answers; never on Windows, whose service runs only while a reader is
+  plugged in) or `not_allowed` (pcscd refuses the process: polkit allows only the active desktop
+  session); `os` is
+  `{ platform, id, idLike, ostree }` (`ostree`: an image-based system; `platform` from `std::env::consts::OS`, `id`/`idLike` from
+  /etc/os-release on Linux), for the install command. `pukRetries` needs a secure channel: `administer`'s `status` gives it.
 - `add_accounts`: `{ families, chain?, account?, label?, reader?, cardId?, pin }` → `{ ok, job }`, once the PIN
   is verified. `chain` is `main` or `test`, `test` by default; `reader` is needed only when more
   than one holds a Keycard. `cardId` optionally pins the physical identity and is checked before PIN verification.
@@ -218,8 +224,13 @@ The tests check, with `KEYCARD_SIMULATOR` naming a 4.0 card and `KEYCARD_SIMULAT
 ## Platforms
 
 - **macOS:** `PCSC.framework`.
-- **Linux:** pcsc-lite's client library, talking to `pcscd`, which must be running, with the
-  reader's driver (`ccid` for most).
+- **Linux:** the host's pcsc-lite client library, talking to `pcscd`, which must be running, with
+  the reader's driver (`ccid` for most). The module loads the host's library at runtime and carries
+  none: only the host's is sure to speak its pcscd's protocol, and the distro keeps it patched.
+  `LIBPCSCLITE_DELEGATE` names another one. It looks by name, then in the usual directories; on
+  NixOS also for the client it was built with. Elsewhere on NixOS, e.g. an `.lgx`, add
+  `pkgs.pcsclite.lib` to `environment.systemPackages`. Without a library, `readers` says `not_installed`; the user installs it (`pcscd` on Debian and Ubuntu,
+  `pcsc-lite` and `ccid` on Fedora and Arch, then `systemctl enable --now pcscd.socket`).
 - **Windows:** `winscard.dll`, on `nix-bundle-lgx`'s system-DLL list.
 
 ## Build and test

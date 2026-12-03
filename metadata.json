@@ -34,8 +34,7 @@
     "platforms": [
       {
         "when": { "os": "linux" },
-        "packages": { "runtime": ["pcsclite"] },
-        "rust": { "packages": { "build": ["pkg-config"], "runtime": ["pcsclite"] } }
+        "rust": { "env": { "PCSC_LIB_DIR": "/", "PCSC_LIB_NAME": "c" } }
       }
     ]
   }

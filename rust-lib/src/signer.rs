@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::accounts::{self, parse_path, EVM_PATH, HARDENED};
 use crate::answers;
 use crate::card::{Card, CardError, CardInfo};
-use crate::link::Readers;
+use crate::link::{Readers, Service};
 use crate::store::{Offered, Store};
 
 /// How long a call waits for the card to check a PIN.
@@ -265,6 +265,7 @@ struct Shared {
     adds: Mutex<HashMap<String, Added>>,
     previews: Mutex<Vec<Preview>>,
     cards: Mutex<Vec<Present>>,
+    service: Mutex<Service>,
     scan: Mutex<()>,
     // No pairing before the module has loaded its persistent store.
     auto_pairing: AtomicBool,
@@ -597,6 +598,16 @@ impl Shared {
             return;
         }
         let slots = self.readers.present();
+        let current_service = self.readers.service();
+        let service_changed = {
+            let mut last = lock(&self.service);
+            if *last != current_service {
+                *last = current_service;
+                true
+            } else {
+                false
+            }
+        };
         let have = lock(&self.cards).clone();
         let next: Vec<Present> = slots
             .iter()
@@ -617,8 +628,8 @@ impl Shared {
         let (before, after) = (keycards(&have), keycards(&next));
         let changed = have != next;
         *lock(&self.cards) = next;
-        if changed {
-            if (before == 0) != (after == 0) {
+        if changed || service_changed {
+            if changed && (before == 0) != (after == 0) {
                 self.events.device_changed(after > 0);
             }
             self.events.accounts_changed(lock(&self.store).list().len());
@@ -982,6 +993,7 @@ impl KeycardSigner {
             adds: Mutex::new(HashMap::new()),
             previews: Mutex::new(Vec::new()),
             cards: Mutex::new(Vec::new()),
+            service: Mutex::new(Service::Ok),
             scan: Mutex::new(()),
             auto_pairing: AtomicBool::new(false),
             default_pairing_attempted: Mutex::new(HashSet::new()),
@@ -1062,6 +1074,12 @@ impl KeycardSigner {
     pub fn cards(&self) -> Vec<Present> {
         self.s.refresh_if_idle();
         lock(&self.s.cards).clone()
+    }
+
+    /// The smart-card service as the last look at the readers found it: `ok`, `not_installed`
+    /// (no pcsc-lite on a Linux host), `not_loadable` (its library doesn't load), `not_running` (no pcscd answers) or `not_allowed`.
+    pub fn reader_service(&self) -> &'static str {
+        self.s.readers.service().as_str()
     }
 
     /// Every connected reader, and whether it holds a card: `[{ reader, card }]`.
@@ -2372,5 +2390,53 @@ mod grouping_tests {
         assert!(store.rename_account(&id, "Unsaved").is_err());
         assert_eq!(store.find(&id), Some(&expected));
         std::fs::remove_file(dir).unwrap();
+    }
+
+    #[test]
+    fn service_transition_notifies_ui_without_cards() {
+        struct ToggleReaders(Arc<Mutex<Service>>);
+        impl Readers for ToggleReaders {
+            fn present(&self) -> Vec<crate::link::Slot> {
+                Vec::new()
+            }
+            fn connect(&self, _: &str, _: bool) -> Result<crate::link::Channel, String> {
+                Err("no reader".into())
+            }
+            fn trusted_cas(&self) -> Vec<[u8; 33]> {
+                Vec::new()
+            }
+            fn service(&self) -> Service {
+                *self.0.lock().unwrap()
+            }
+        }
+        struct CountEvents(Arc<std::sync::atomic::AtomicUsize>);
+        impl Events for CountEvents {
+            fn sign_progress(&self, _: &str, _: JobState) {}
+            fn accounts_changed(&self, _: usize) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn device_changed(&self, _: bool) {}
+        }
+
+        let state = Arc::new(Mutex::new(Service::NotRunning));
+        let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let signer = KeycardSigner::new(
+            Box::new(ToggleReaders(Arc::clone(&state))),
+            Store::new(),
+            Box::new(CountEvents(Arc::clone(&events))),
+        );
+        // Initial refresh saw Ok -> NotRunning.
+        assert_eq!(signer.reader_service(), "not_running");
+        let after_init = events.load(Ordering::SeqCst);
+
+        // No change: no extra event.
+        signer.refresh();
+        assert_eq!(events.load(Ordering::SeqCst), after_init);
+
+        // Service starts answering with no card inserted: UI must still be notified.
+        *state.lock().unwrap() = Service::Ok;
+        signer.refresh();
+        assert_eq!(signer.reader_service(), "ok");
+        assert_eq!(events.load(Ordering::SeqCst), after_init + 1);
     }
 }

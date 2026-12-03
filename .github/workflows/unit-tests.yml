@@ -63,10 +63,19 @@ jobs:
           echo "tests run: $ran"
           [ "$ran" -ge 11 ]
 
-      - name: clippy and rustfmt
+      # As metadata.json sets them: pcsc-sys links nothing, src/host_pcsc.rs loads the host's client.
+      - name: clippy, rustfmt and the pcsc-lite loader
+        env:
+          PCSC_LIB_DIR: /
+          PCSC_LIB_NAME: c
+          KEYCARD_TEST_PCSCLITE: /usr/lib/x86_64-linux-gnu/libpcsclite.so.1
         run: |
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev
+          sudo apt-get install -y --no-install-recommends libpcsclite1
+          test -e "$KEYCARD_TEST_PCSCLITE"
           cd rust-lib
+          set -o pipefail
+          cargo test --locked --no-default-features --features pcsc --lib host_pcsc 2>&1 | tee /tmp/loader.log
+          grep -q '^test result: ok\. 3 passed' /tmp/loader.log
           cargo clippy --locked --no-default-features --features pcsc,simulator --all-targets -- -D warnings
           cargo fmt --check
 

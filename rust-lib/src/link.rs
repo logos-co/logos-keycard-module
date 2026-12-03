@@ -67,6 +67,38 @@ pub trait Readers: Send + Sync {
     fn connect(&self, reader: &str, keep: bool) -> Result<Channel, String>;
     /// The CAs a 4.0 card's identity must be signed by.
     fn trusted_cas(&self) -> Vec<[u8; 33]>;
+    /// Whether the smart-card service can be reached, so the UI can say why no reader shows.
+    fn service(&self) -> Service {
+        Service::Ok
+    }
+}
+
+/// The smart-card service, as the last attempt to reach it found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Service {
+    Ok,
+    /// Linux: no pcsc-lite client library on the host. The module uses the host's, never one of
+    /// its own, so its protocol matches the host's pcscd and it gets the distro's security fixes.
+    NotInstalled,
+    /// Linux: the host's client is there but doesn't load, e.g. only a 32-bit one.
+    NotLoadable,
+    /// The client is there but no pcscd answers: not installed, or not running.
+    NotRunning,
+    /// pcscd answers but refuses this process (polkit's access_pcsc): Basecamp wasn't started
+    /// from the active desktop session, e.g. over SSH or as a background service.
+    NotAllowed,
+}
+
+impl Service {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Service::Ok => "ok",
+            Service::NotInstalled => "not_installed",
+            Service::NotLoadable => "not_loadable",
+            Service::NotRunning => "not_running",
+            Service::NotAllowed => "not_allowed",
+        }
+    }
 }
 
 /// APDUs over TCP: each one length-prefixed, its answer the data's length, the data and the
@@ -185,10 +217,54 @@ impl Drop for PcscLink {
     }
 }
 
+#[cfg(feature = "pcsc")]
+enum PcscErr {
+    #[cfg(target_os = "linux")]
+    NoClient(crate::host_pcsc::Missing),
+    NotRunning,
+    NotAllowed,
+    Other(pcsc::Error),
+}
+
+#[cfg(feature = "pcsc")]
+impl PcscErr {
+    fn service(&self) -> Service {
+        match self {
+            #[cfg(target_os = "linux")]
+            PcscErr::NoClient(crate::host_pcsc::Missing::NotInstalled) => Service::NotInstalled,
+            #[cfg(target_os = "linux")]
+            PcscErr::NoClient(crate::host_pcsc::Missing::NotLoadable) => Service::NotLoadable,
+            // Windows runs its service only while a reader is plugged in: this is no reader.
+            PcscErr::NotRunning if cfg!(windows) => Service::Ok,
+            PcscErr::NotRunning => Service::NotRunning,
+            PcscErr::NotAllowed => Service::NotAllowed,
+            // Another error (a card, a reader) says the service itself answered.
+            PcscErr::Other(_) => Service::Ok,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            #[cfg(target_os = "linux")]
+            PcscErr::NoClient(crate::host_pcsc::Missing::NotInstalled) => {
+                "PC/SC: pcsc-lite is not installed".into()
+            }
+            #[cfg(target_os = "linux")]
+            PcscErr::NoClient(crate::host_pcsc::Missing::NotLoadable) => {
+                "PC/SC: the system's pcsc-lite library can't be loaded".into()
+            }
+            PcscErr::NotRunning => "PC/SC: the smart-card service is not running".into(),
+            PcscErr::NotAllowed => "PC/SC: the smart-card service refused this process".into(),
+            PcscErr::Other(e) => format!("PC/SC: {e}"),
+        }
+    }
+}
+
 /// The smart-card readers PC/SC knows: pcscd on Linux, the system's service elsewhere.
 #[cfg(feature = "pcsc")]
 pub struct Pcsc {
     ctx: std::sync::Mutex<Option<pcsc::Context>>,
+    service: std::sync::Mutex<Service>,
 }
 
 #[cfg(feature = "pcsc")]
@@ -196,30 +272,52 @@ impl Pcsc {
     pub fn new() -> Self {
         Pcsc {
             ctx: std::sync::Mutex::new(None),
+            service: std::sync::Mutex::new(Service::Ok),
         }
     }
 
-    /// The context, established on first use and again after the service restarts.
+    /// The context, established on first use and again after the service restarts. Notes how
+    /// the service was found, for `service`.
     fn with_ctx<T>(
         &self,
         f: impl Fn(&pcsc::Context) -> Result<T, pcsc::Error>,
     ) -> Result<T, String> {
+        let r = self.with_ctx_inner(f);
+        let state = match &r {
+            Ok(_) => Service::Ok,
+            Err(e) => e.service(),
+        };
+        *self.service.lock().unwrap_or_else(|e| e.into_inner()) = state;
+        r.map_err(|e| e.message())
+    }
+
+    fn with_ctx_inner<T>(
+        &self,
+        f: impl Fn(&pcsc::Context) -> Result<T, pcsc::Error>,
+    ) -> Result<T, PcscErr> {
         let mut guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..2 {
             if guard.is_none() {
-                *guard = Some(
-                    pcsc::Context::establish(pcsc::Scope::User)
-                        .map_err(|e| format!("PC/SC: {e}"))?,
-                );
+                #[cfg(target_os = "linux")]
+                crate::host_pcsc::load().map_err(PcscErr::NoClient)?;
+                *guard = Some(match pcsc::Context::establish(pcsc::Scope::User) {
+                    Ok(c) => c,
+                    Err(pcsc::Error::NoService) | Err(pcsc::Error::ServiceStopped) => {
+                        return Err(PcscErr::NotRunning)
+                    }
+                    Err(pcsc::Error::SecurityViolation) => return Err(PcscErr::NotAllowed),
+                    Err(e) => return Err(PcscErr::Other(e)),
+                });
             }
             match f(guard.as_ref().expect("just made")) {
                 Err(pcsc::Error::InvalidHandle)
                 | Err(pcsc::Error::NoService)
                 | Err(pcsc::Error::ServiceStopped) => *guard = None,
-                other => return other.map_err(|e| format!("PC/SC: {e}")),
+                // A SecurityViolation here is about one card (polkit's access_card), not the service.
+                other => return other.map_err(PcscErr::Other),
             }
         }
-        Err("PC/SC: the smart-card service is not running".into())
+        Err(PcscErr::NotRunning)
     }
 }
 
@@ -232,6 +330,10 @@ impl Default for Pcsc {
 
 #[cfg(feature = "pcsc")]
 impl Readers for Pcsc {
+    fn service(&self) -> Service {
+        *self.service.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn readers(&self) -> Vec<String> {
         self.with_ctx(|ctx| match ctx.list_readers_owned() {
             Ok(r) => Ok(r.iter().map(|n| n.to_string_lossy().into_owned()).collect()),
@@ -297,5 +399,33 @@ pub fn from_env() -> Box<dyn Readers> {
         _ => Box::new(Pcsc::new()),
         #[cfg(not(feature = "pcsc"))]
         _ => Box::new(Simulator::new("")),
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::Service;
+
+    #[test]
+    fn service_names_are_the_api() {
+        assert_eq!(Service::Ok.as_str(), "ok");
+        assert_eq!(Service::NotInstalled.as_str(), "not_installed");
+        assert_eq!(Service::NotLoadable.as_str(), "not_loadable");
+        assert_eq!(Service::NotRunning.as_str(), "not_running");
+        assert_eq!(Service::NotAllowed.as_str(), "not_allowed");
+    }
+
+    #[cfg(feature = "pcsc")]
+    #[test]
+    fn a_stopped_service_is_no_reader_on_windows_only() {
+        let stopped = super::PcscErr::NotRunning.service();
+        let want = if cfg!(windows) {
+            Service::Ok
+        } else {
+            Service::NotRunning
+        };
+        assert_eq!(stopped, want);
+        let card = super::PcscErr::Other(pcsc::Error::SecurityViolation);
+        assert_eq!(card.service(), Service::Ok);
     }
 }

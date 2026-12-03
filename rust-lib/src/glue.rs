@@ -43,7 +43,11 @@ pub trait KeycardModule: Send + Sync + 'static {
     /// The readers holding a card, and what each card tells before its PIN:
     /// `{ ok, cards: [{ reader, version?, initialized?, keyUid?, secureChannel?, pinRetries?, taproot?, identity?, trustedByPerson?, paired, error?, untrusted? }] }`.
     fn cards(&self) -> String;
-    /// Every connected reader, empty or not: `{ ok, readers: [{ reader, card }] }`.
+    /// Every connected reader, empty or not, and why there may be none:
+    /// `{ ok, readers: [{ reader, card }], service, os: { platform, id, idLike, ostree } }`. `service` is
+    /// `ok`, `not_installed` (Linux: no pcsc-lite on the host), `not_loadable` (Linux: its library doesn't
+    /// load), `not_running` (no pcscd answers) or
+    /// `not_allowed` (pcscd refuses this process: not started from the active desktop session).
     fn readers(&self) -> String;
     /// Physical card administration; see README for the strict action schema. Secrets are transient.
     fn administer(&self, params_json: String) -> String;
@@ -509,7 +513,15 @@ impl KeycardModule for KeycardModuleImpl {
     }
 
     fn readers(&self) -> String {
-        json!({ "ok": true, "readers": self.keycard.readers() }).to_string()
+        let readers = self.keycard.readers();
+        json!({
+            "ok": true,
+            "readers": readers,
+            // Why there may be no reader, and which distro, so the UI can name the install command.
+            "service": self.keycard.reader_service(),
+            "os": host_os(),
+        })
+        .to_string()
     }
 
     fn administer(&self, mut params_json: String) -> String {
@@ -649,4 +661,25 @@ impl KeycardModule for KeycardModuleImpl {
 #[no_mangle]
 pub extern "Rust" fn logos_module_install() {
     install::<KeycardModuleImpl>();
+}
+
+/// The host's platform and (on Linux) distro from /etc/os-release: `{ platform, id, idLike, ostree }`.
+fn host_os() -> &'static serde_json::Value {
+    static OS: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+        let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+        let field = |key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+                .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
+                .unwrap_or_default()
+        };
+        json!({
+            "platform": std::env::consts::OS,
+            "id": field("ID"),
+            "idLike": field("ID_LIKE"),
+            // Packages aren't installed the distro's usual way there (Silverblue, Bazzite).
+            "ostree": std::path::Path::new("/run/ostree-booted").exists(),
+        })
+    });
+    &OS
 }
