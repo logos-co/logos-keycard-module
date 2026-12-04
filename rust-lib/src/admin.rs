@@ -12,6 +12,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+/// The Keycard app's backend, which runs as a core module under this name. The app's view
+/// administers cards only through it.
+pub const APP: &str = "keycard_ui_backend";
+
+/// Whether a calling module may administer cards: the app's backend alone. The glue admits the
+/// trusted host as well.
+pub fn admits(module: &str) -> bool {
+    module == APP
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -414,6 +424,15 @@ mod tests {
         }
         serde_json::from_value(v).unwrap()
     }
+    // The app's backend, not its view: the view has no business administering cards directly.
+    #[test]
+    fn the_app_backend_not_its_view() {
+        assert!(admits("keycard_ui_backend"));
+        for who in ["keycard_ui", "keycard_ui_backend_x", "keycard_ui_backends"] {
+            assert!(!admits(who), "{who}");
+        }
+    }
+
     #[test]
     fn setup_defaults_pairing_but_preserves_explicit_custom_passwords() {
         let default = request(
