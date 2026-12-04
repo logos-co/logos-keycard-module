@@ -95,7 +95,8 @@ master key identity. No PIN or pairing data is shared between the providers.
 not a seed wallet shared across cards. Every request requires `action`, `reader`, `cardId`
 (the `adminId` returned by `cards`) and `keyUid` (the current value, or `""` for an empty
 card). SELECT checks both identifiers before sending credentials or changing anything.
-Calls are restricted to the authenticated `keycard_ui` module or trusted host anchor, including PIN-free reset.
+Calls are restricted to the Keycard app's backend, the core module `keycard_ui_backend`, or the
+trusted host anchor, including PIN-free reset; the app's view is refused like any other caller.
 An uninitialized 3.x card is guarded by the hash of its secure-channel public key until
 initialization gives it an instance UID. Administration shares the module's busy lock.
 
