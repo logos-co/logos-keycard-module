@@ -526,9 +526,9 @@ impl KeycardModule for KeycardModuleImpl {
 
     fn administer(&self, mut params_json: String) -> String {
         // Factory reset is intentionally PIN-free on the applet. Keep administration behind
-        // the authenticated Keycard UI / trusted host, never arbitrary signer consumers.
+        // the Keycard app's backend / trusted host, never arbitrary signer consumers.
         let allowed = match logos_rust_sdk::current_caller() {
-            logos_rust_sdk::LogosCaller::Module { name, .. } => name == "keycard_ui",
+            logos_rust_sdk::LogosCaller::Module { name, .. } => crate::admin::admits(&name),
             logos_rust_sdk::LogosCaller::HostAnchor => true,
             _ => false,
         };
