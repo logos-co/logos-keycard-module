@@ -3,8 +3,8 @@ use crate::card::{Card, CardError};
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::{bip32::Xpriv, secp256k1::Secp256k1, Network};
 use keycard_rs::{
-    constants::{capability, get_status_p1, store_data_p1},
-    parsing::{ApplicationStatus, Mnemonic},
+    constants::{capability, store_data_p1},
+    parsing::Mnemonic,
     Metadata,
 };
 use logos_signer_interface::Secret;
@@ -274,9 +274,7 @@ pub(crate) fn execute(card: &mut Card, req: &Request) -> Result<Value, CardError
             json!({"message":"Card initialized. Pair it if requested, then create or import its recovery keys."})
         }
         Status => {
-            let r = check(card.cmd.get_status(get_status_p1::APPLICATION))?;
-            let s =
-                ApplicationStatus::from_tlv(r.data()).map_err(|_| bad("Invalid card status"))?;
+            let s = card.status()?;
             let card_name = card
                 .cmd
                 .get_data(store_data_p1::PUBLIC)

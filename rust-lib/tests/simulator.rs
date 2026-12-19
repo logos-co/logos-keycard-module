@@ -5,6 +5,8 @@
 
 #![cfg(feature = "simulator")]
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -12,7 +14,7 @@ use std::time::{Duration, Instant};
 use bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
 use bitcoin::secp256k1::Secp256k1;
 use keycard_module::accounts;
-use keycard_module::link::Simulator;
+use keycard_module::link::{Simulator, TcpLink};
 use keycard_module::signer::{
     AddEntry, AddRequest, ChangePinRequest, KeycardSigner, PairRequest, Quiet, TrustRequest,
     UnblockRequest,
@@ -283,25 +285,175 @@ fn a_blocked_pin_is_unblocked_with_the_puk() {
         new_pin: Secret::new("111111"),
     });
     assert_eq!(wrong.unwrap_err().code, ErrorCode::WrongSecret);
+    assert_eq!(tries(&k), (Some(0), Some(4)));
     k.unblock_pin(UnblockRequest {
         reader: None,
         puk: Secret::new(PUK),
         new_pin: Secret::new("111111"),
     })
     .expect("unblocked");
-    let job = k
-        .sign(request(&evm, Some("111111")))
-        .expect("signs with the new PIN");
-    assert_eq!(settle(&mut k, &job), JobState::Done);
+    assert_eq!(tries(&k), (Some(3), Some(5)));
+    its_tries_follow_a_signature(&mut k, &evm, "111111");
 
+    let wrong = k.change_pin(ChangePinRequest {
+        reader: None,
+        pin: Secret::new("000000"),
+        new_pin: Secret::new(PIN),
+    });
+    assert_eq!(wrong.unwrap_err().code, ErrorCode::WrongSecret);
+    assert_eq!(tries(&k), (Some(2), Some(5)));
     k.change_pin(ChangePinRequest {
         reader: None,
         pin: Secret::new("111111"),
         new_pin: Secret::new(PIN),
     })
     .expect("PIN changed back");
+    assert_eq!(tries(&k), (Some(3), Some(5)));
     let job = k.sign(request(&evm, Some(PIN))).expect("signs");
     assert_eq!(settle(&mut k, &job), JobState::Done);
+}
+
+/// Through JSON, so the names on the wire are checked too.
+fn tries(k: &KeycardSigner) -> (Option<u64>, Option<u64>) {
+    let entry = serde_json::to_value(k.cards().remove(0)).expect("a cards entry");
+    (entry["pinRetries"].as_u64(), entry["pukRetries"].as_u64())
+}
+
+fn available(k: &KeycardSigner) -> bool {
+    k.routing_connections()["connections"][0]["available"] == true
+}
+
+fn its_tries_follow_a_signature(k: &mut KeycardSigner, account: &Account, pin: &str) {
+    assert!(k.sign(request(account, Some("000000"))).is_err());
+    assert_eq!(tries(k), (Some(2), Some(5)));
+    let job = k.sign(request(account, Some(pin))).expect("signs");
+    assert_eq!(settle(k, &job), JobState::Done);
+    assert_eq!(
+        tries(k),
+        (Some(3), Some(5)),
+        "the right PIN gives the tries back"
+    );
+}
+
+fn its_tries_follow_each_session(k: &KeycardSigner) {
+    assert_eq!(tries(k), (Some(3), Some(5)));
+    for left in [2, 1, 0] {
+        let wrong = admin_request(
+            k,
+            "change_pin",
+            serde_json::json!({"pin":"999999","newPin":"234567"}),
+        );
+        assert!(k.administer(wrong).is_err());
+        assert_eq!(tries(k), (Some(left), Some(5)));
+        assert_eq!(available(k), left > 0, "a blocked card takes no request");
+    }
+    let wrong = admin_request(
+        k,
+        "unblock_pin",
+        serde_json::json!({"puk":"000000000000","newPin":"234567"}),
+    );
+    assert!(k.administer(wrong).is_err());
+    assert_eq!(tries(k), (Some(0), Some(4)));
+    admin(
+        k,
+        "unblock_pin",
+        serde_json::json!({"puk":PUK,"newPin":"234567"}),
+    );
+    assert_eq!(tries(k), (Some(3), Some(5)));
+    assert!(available(k));
+}
+
+#[test]
+fn cards_tell_the_pin_and_puk_tries_left() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let k = rig(&addr, &Setup::default());
+    its_tries_follow_each_session(&k);
+    admin(
+        &k,
+        "factory_reset",
+        serde_json::json!({"confirmation":"RESET"}),
+    );
+    assert_eq!(tries(&k), (None, None), "a card not set up has no PIN");
+}
+
+/// A link to the card at `addr` that refuses OPEN SECURE CHANNEL.
+fn without_a_channel(addr: &str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let here = listener.local_addr().expect("its address").to_string();
+    let addr = addr.to_string();
+    std::thread::spawn(move || {
+        while let Ok((client, _)) = listener.accept() {
+            let addr = addr.clone();
+            std::thread::spawn(move || relay(client, &addr));
+        }
+    });
+    here
+}
+
+fn relay(mut client: TcpStream, addr: &str) -> std::io::Result<()> {
+    let mut card = TcpLink::connect(addr)?;
+    loop {
+        let mut len = [0u8; 4];
+        client.read_exact(&mut len)?;
+        let mut apdu = vec![0u8; u32::from_be_bytes(len) as usize];
+        client.read_exact(&mut apdu)?;
+        let answer = if apdu.get(1) == Some(&0x10) {
+            vec![0x6f, 0x00]
+        } else {
+            card.exchange(&apdu)?
+        };
+        client.write_all(&((answer.len() - 2) as u32).to_be_bytes())?;
+        client.write_all(&answer)?;
+    }
+}
+
+#[test]
+fn a_card_whose_channel_fails_tells_the_pin_tries_of_its_select() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let k = rig(&addr, &Setup::default());
+    let link = without_a_channel(&addr);
+    let seen = || {
+        tries(&KeycardSigner::new(
+            Box::new(Simulator::new(link.as_str())),
+            Store::new(),
+            Box::new(Quiet),
+        ))
+    };
+    assert_eq!(seen(), (Some(3), None));
+    for _ in 0..3 {
+        let wrong = admin_request(
+            &k,
+            "change_pin",
+            serde_json::json!({"pin":"999999","newPin":"234567"}),
+        );
+        assert!(k.administer(wrong).is_err());
+    }
+    assert_eq!(seen(), (Some(0), None));
+}
+
+#[test]
+fn a_3x_card_tells_its_tries_while_paired() {
+    let Some(addr) = named("KEYCARD_SIMULATOR_V3") else {
+        return;
+    };
+    let _turn = turn_v3();
+    let k = rig(&addr, &Setup::default());
+    assert_eq!(tries(&k), (None, None), "no secure channel yet");
+    k.pair(PairRequest {
+        reader: None,
+        pairing_password: Secret::new(Setup::default().pairing_password),
+    })
+    .expect("paired");
+    its_tries_follow_each_session(&k);
+    let slot = admin(&k, "status", serde_json::json!({}))["pairingSlot"].clone();
+    admin(
+        &k,
+        "unpair",
+        serde_json::json!({"pin":"234567","slot":slot}),
+    );
+    assert_eq!(tries(&k), (None, None), "no secure channel any more");
 }
 
 #[test]
@@ -442,6 +594,7 @@ fn a_3x_card_is_paired_once_then_signs() {
     assert!(e.contains("4.0"), "taproot needs applet 4.0: {e}");
     let got = add(&k, vec![Family::Evm, Family::Bitcoin], Chain::Test);
     assert_eq!(got.len(), 2);
+    its_tries_follow_a_signature(&mut k, &got[0], PIN);
     conformance::run(
         &mut k,
         &Fixture {
@@ -956,6 +1109,11 @@ fn default_pairing_waits_for_store_and_survives_restart() {
     std::fs::create_dir_all(&dir).unwrap();
     k.set_store(Store::open(&dir).unwrap());
     assert!(k.cards()[0].paired);
+    assert_eq!(
+        tries(&k),
+        (Some(3), Some(5)),
+        "read in the session that paired it"
+    );
     let before = admin(&k, "status", serde_json::json!({}))["freePairingSlots"].clone();
     for _ in 0..5 {
         k.refresh();
@@ -975,6 +1133,7 @@ fn default_pairing_waits_for_store_and_survives_restart() {
     );
     k.set_store(Store::open(&dir).unwrap());
     assert!(k.cards()[0].paired);
+    assert_eq!(tries(&k), (Some(3), Some(5)), "read with the saved pairing");
     let status = admin(&k, "status", serde_json::json!({}));
     assert_eq!(
         status["freePairingSlots"], before,
