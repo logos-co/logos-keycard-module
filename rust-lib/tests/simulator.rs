@@ -377,35 +377,69 @@ fn cards_tell_the_pin_and_puk_tries_left() {
     assert_eq!(tries(&k), (None, None), "a card not set up has no PIN");
 }
 
-/// A link to the card at `addr` that refuses OPEN SECURE CHANNEL.
-fn without_a_channel(addr: &str) -> String {
+/// What a forged card answers to a command, given the card's own answer: `None` drops the link.
+type Forgery = fn(&[u8], Vec<u8>) -> Option<Vec<u8>>;
+
+/// A link to the card at `addr` whose answers go through `forge`.
+fn forged(addr: &str, forge: Forgery) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let here = listener.local_addr().expect("its address").to_string();
     let addr = addr.to_string();
     std::thread::spawn(move || {
         while let Ok((client, _)) = listener.accept() {
             let addr = addr.clone();
-            std::thread::spawn(move || relay(client, &addr));
+            std::thread::spawn(move || relay(client, &addr, forge));
         }
     });
     here
 }
 
-fn relay(mut client: TcpStream, addr: &str) -> std::io::Result<()> {
+fn relay(mut client: TcpStream, addr: &str, forge: Forgery) -> std::io::Result<()> {
     let mut card = TcpLink::connect(addr)?;
     loop {
         let mut len = [0u8; 4];
         client.read_exact(&mut len)?;
         let mut apdu = vec![0u8; u32::from_be_bytes(len) as usize];
         client.read_exact(&mut apdu)?;
-        let answer = if apdu.get(1) == Some(&0x10) {
-            vec![0x6f, 0x00]
-        } else {
-            card.exchange(&apdu)?
+        let Some(answer) = forge(&apdu, card.exchange(&apdu)?) else {
+            return Ok(());
         };
         client.write_all(&((answer.len() - 2) as u32).to_be_bytes())?;
         client.write_all(&answer)?;
     }
+}
+
+/// SELECT's answer, when the card gave one.
+fn selected(apdu: &[u8], answer: &[u8]) -> bool {
+    apdu.starts_with(&[0x00, 0xa4]) && answer.len() > 102 && answer.ends_with(&[0x90, 0x00])
+}
+
+/// OPEN SECURE CHANNEL's answer from a 4.0 card: its key for the session, then its signature.
+fn opened(apdu: &[u8], answer: &[u8]) -> bool {
+    apdu.get(1) == Some(&0x10) && answer.len() > 67 && answer.ends_with(&[0x90, 0x00])
+}
+
+/// A card that answers OPEN SECURE CHANNEL with a status word.
+fn refusing(apdu: &[u8], answer: Vec<u8>) -> Option<Vec<u8>> {
+    Some(if apdu.get(1) == Some(&0x10) {
+        vec![0x6f, 0x00]
+    } else {
+        answer
+    })
+}
+
+/// A card whose link drops at OPEN SECURE CHANNEL.
+fn dropping(apdu: &[u8], answer: Vec<u8>) -> Option<Vec<u8>> {
+    (apdu.get(1) != Some(&0x10)).then_some(answer)
+}
+
+/// What a module that never saw the card behind `link` lists for it.
+fn first_look(link: &str) -> KeycardSigner {
+    KeycardSigner::new(
+        Box::new(Simulator::new(link)),
+        Store::new(),
+        Box::new(Quiet),
+    )
 }
 
 #[test]
@@ -413,13 +447,11 @@ fn a_card_whose_channel_fails_tells_the_pin_tries_of_its_select() {
     let Some(addr) = simulator() else { return };
     let _turn = turn();
     let k = rig(&addr, &Setup::default());
-    let link = without_a_channel(&addr);
+    let (refusing, dropping) = (forged(&addr, refusing), forged(&addr, dropping));
     let seen = || {
-        tries(&KeycardSigner::new(
-            Box::new(Simulator::new(link.as_str())),
-            Store::new(),
-            Box::new(Quiet),
-        ))
+        let seen = [&refusing, &dropping].map(|link| tries(&first_look(link)));
+        assert_eq!(seen[0], seen[1], "a refusal and a lost link read alike");
+        seen[0]
     };
     assert_eq!(seen(), (Some(3), None));
     for _ in 0..3 {
@@ -431,6 +463,130 @@ fn a_card_whose_channel_fails_tells_the_pin_tries_of_its_select() {
         assert!(k.administer(wrong).is_err());
     }
     assert_eq!(seen(), (Some(0), None));
+}
+
+const UNPROVEN: &str = "this card did not prove its identity: it may not be genuine";
+
+fn refused_as_unproven(link: &str, what: &str) {
+    let k = first_look(link);
+    let card = k.cards().remove(0);
+    assert!(card.card.is_none(), "{what}: {card:?}");
+    assert_eq!(card.error.as_deref(), Some(UNPROVEN), "{what}");
+    assert!(card.untrusted.is_none(), "{what}: nothing to trust");
+    assert_eq!(
+        k.routing_connections()["connections"],
+        serde_json::json!([]),
+        "{what}: no connection to send a request to"
+    );
+    assert!(
+        exported(&k, add_request(vec![Family::Evm], Chain::Test)).is_err(),
+        "{what}"
+    );
+}
+
+#[test]
+fn a_card_showing_another_cards_certificate_or_none_is_refused() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let k = rig(&addr, &Setup::default());
+    assert!(k.cards()[0].card.is_some(), "the card itself is genuine");
+
+    // Another card's certificate, which Keycard's CA signed too, as a counterfeit would show.
+    let borrowed = forged(&addr, |apdu, mut answer| {
+        if selected(apdu, &answer) {
+            let theirs = sim::certificate_by(&Setup::default().ca, &sim::OTHER_IDENTITY_SECRET);
+            let at = answer.len() - 100;
+            answer[at..at + 98].copy_from_slice(&theirs);
+        }
+        Some(answer)
+    });
+    refused_as_unproven(&borrowed, "another card's certificate");
+
+    let none = forged(&addr, |apdu, answer| {
+        if !selected(apdu, &answer) {
+            return Some(answer);
+        }
+        let head = if answer[1] == 0x81 { 3 } else { 2 };
+        let rest = &answer[head..answer.len() - 102];
+        let mut told = vec![0xa4];
+        if rest.len() > 0x7f {
+            told.push(0x81);
+        }
+        told.push(rest.len() as u8);
+        told.extend_from_slice(rest);
+        told.extend_from_slice(&[0x90, 0x00]);
+        Some(told)
+    });
+    refused_as_unproven(&none, "no certificate");
+}
+
+#[test]
+fn a_card_not_set_up_proves_its_identity_too() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let holds = Setup::default().identity;
+
+    sim::fresh(&addr).expect("a fresh card");
+    let theirs = sim::certificate_by(&Setup::default().ca, &sim::OTHER_IDENTITY_SECRET);
+    sim::identify(&addr, &theirs, &holds).expect("an identity");
+    refused_as_unproven(&addr, "a counterfeit not set up");
+
+    sim::fresh(&addr).expect("a fresh card");
+    sim::identify(&addr, &sim::certificate(), &holds).expect("an identity");
+    let listed = |link: &str, what: &str| {
+        let card = first_look(link).cards().remove(0);
+        assert!(card.error.is_none(), "{what}: {card:?}");
+        assert!(!card.card.expect(what).initialized, "{what}");
+    };
+    listed(&addr, "a genuine card");
+    listed(&forged(&addr, refusing), "one that refuses the handshake");
+    listed(&forged(&addr, dropping), "one whose link drops");
+
+    let k = first_look(&addr);
+    admin(
+        &k,
+        "initialize",
+        serde_json::json!({"newPin":PIN,"puk":PUK}),
+    );
+    assert_eq!(tries(&k), (Some(3), Some(5)), "set up after that handshake");
+}
+
+#[test]
+fn a_handshake_answer_that_proves_nothing_refuses_the_card() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let _k = rig(&addr, &Setup::default());
+    let spoiled: [(&str, Forgery); 4] = [
+        ("a signature that is not the card's", |apdu, mut answer| {
+            if opened(apdu, &answer) {
+                let last = answer.len() - 3;
+                answer[last] ^= 1;
+            }
+            Some(answer)
+        }),
+        ("a signature that doesn't parse", |apdu, mut answer| {
+            if opened(apdu, &answer) {
+                answer[65] = 0x31;
+            }
+            Some(answer)
+        }),
+        ("a session key that doesn't parse", |apdu, mut answer| {
+            if opened(apdu, &answer) {
+                answer[0] = 0x05;
+            }
+            Some(answer)
+        }),
+        ("an answer too short for both", |apdu, answer| {
+            Some(if opened(apdu, &answer) {
+                [&answer[..10], &[0x90, 0x00]].concat()
+            } else {
+                answer
+            })
+        }),
+    ];
+    for (what, forge) in spoiled {
+        refused_as_unproven(&forged(&addr, forge), what);
+    }
 }
 
 #[test]

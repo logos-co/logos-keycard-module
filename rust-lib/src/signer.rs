@@ -566,11 +566,26 @@ impl Shared {
                     format!("Automatic pairing could not complete: {e}. Pair this card manually.")
                 });
                 let mut info = c.info();
-                if let Ok(status) = self.open_channel(&mut c).and_then(|()| c.status()) {
-                    info.pin_retries = Some(status.pin_retry_count());
-                    info.puk_retries = Some(status.puk_retry_count());
+                let read = if info.initialized {
+                    self.open_channel(&mut c)
+                        .and_then(|()| c.status())
+                        .map(Some)
+                } else if info.secure_channel == 2 {
+                    c.prove().map(|()| None)
+                } else {
+                    Ok(None)
+                };
+                match read {
+                    Ok(status) => {
+                        if let Some(status) = status {
+                            info.pin_retries = Some(status.pin_retry_count());
+                            info.puk_retries = Some(status.puk_retry_count());
+                        }
+                        (Some(info), error, None)
+                    }
+                    Err(e @ CardError::Unproven) => (None, Some(e.to_string()), None),
+                    Err(_) => (Some(info), error, None),
                 }
-                (Some(info), error, None)
             }
             Err(CardError::Untrusted(identity)) => {
                 (None, Some(CardError::Untrusted(None).to_string()), identity)

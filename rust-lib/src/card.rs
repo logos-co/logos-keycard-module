@@ -19,6 +19,8 @@ pub enum CardError {
     NotKeycard,
     /// A 4.0 card whose identity no trusted CA signed, nor the person trusted: its identity key.
     Untrusted(Option<String>),
+    /// A 4.0 card whose secure channel didn't prove it holds the identity key of its certificate.
+    Unproven,
     NotInitialized,
     /// Initialised, but holding no key yet.
     NoKey,
@@ -44,6 +46,9 @@ impl std::fmt::Display for CardError {
             CardError::NotKeycard => f.write_str("this card is not a Keycard"),
             CardError::Untrusted(_) => {
                 f.write_str("this card's identity is not signed by Keycard: it may not be genuine")
+            }
+            CardError::Unproven => {
+                f.write_str("this card did not prove its identity: it may not be genuine")
             }
             CardError::NotInitialized => f.write_str(
                 "this Keycard is not set up yet: open Card administration to set its PIN",
@@ -232,7 +237,21 @@ impl Card {
                     other => other,
                 });
         }
-        self.cmd.auto_open_secure_channel().map_err(link)
+        self.prove()
+    }
+
+    /// A 4.0 card's handshake, which it answers before it is set up too: the secure channel opens
+    /// only if the card proves its identity.
+    pub fn prove(&mut self) -> Result<()> {
+        self.cmd.auto_open_secure_channel().map_err(|e| match e {
+            // How keycard-rs reports an answer that fails its check; a failed link is `Io`.
+            keycard_rs::Error::Protocol(_) => CardError::Unproven,
+            // The host's failing RNG has this kind too: told by its text, it stays a link error.
+            keycard_rs::Error::Crypto(m) if m != "Failed to generate ephemeral secret" => {
+                CardError::Unproven
+            }
+            other => link(other),
+        })
     }
 
     /// Pair a 3.x card with its pairing password, for this module to keep.
