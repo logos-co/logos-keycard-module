@@ -16,7 +16,9 @@ for a 3.x card only, the pairing key its secure channel needs, readable by this 
 PC/SC: pcsc-lite's `pcscd` on Linux, the system's smart-card service on macOS and Windows. A card in
 a USB reader or on an NFC one is the same to it. Each operation is one session: SELECT the Keycard
 applet, open the secure channel, verify the PIN, send the commands, then reset the card, so no
-verified PIN outlives the session.
+verified PIN outlives the session. Reading a card for `cards` is lighter: SELECT, a new 3.x card's
+default pairing as below, then GET STATUS over the secure channel, where it opens without the
+person. No PIN is verified, so the card isn't reset afterwards.
 
 [keycard-rs](https://github.com/keycard-tech/keycard-rs) speaks the applet's commands and both
 secure channels:
@@ -68,13 +70,15 @@ marks such a wallet `locked`, so the app can say why its accounts are missing. T
 trusted identities and remembered cards stay plain: they are needed before the PIN. An account is `available` while
 a card with that key UID is in a reader. The module looks at the readers every second and a half,
 reads a card when it is inserted and again after each of its own sessions, which can change the
-card's pairing or its PIN tries, and announces a change with `signer_changed` and
+card's pairing or its PIN and PUK tries, and announces a change with `signer_changed` and
 `signer_accounts_changed`. `remove_account` stops offering an account.
 
 **The alternate PIN.** Applet 4.0 has a second PIN that opens a decoy wallet: the same master key with
 another chain code, so every derived key differs while the key UID stays the same. Without one given
 at INIT, the card takes the PUK's first six digits. An account offered under one PIN and signed under
-the other fails with `unavailable`, naming this, since the card's key is not the account's.
+the other fails with `unavailable`, naming this, since the card's key is not the account's. A 4.0
+card tells the tries of the PIN that opened it last: after the alternate PIN, `pinRetries` in
+`cards` is that PIN's, and the main PIN may be blocked while it is above 0.
 
 ## The seed's unlock key
 
@@ -142,11 +146,18 @@ The signer interface's methods, as `docs/interface.md` there specifies them:
 
 For the Keycard's app:
 
-- `cards`: the readers holding a card, and what each card's SELECT told:
-  `{ ok, cards: [{ reader, version?, initialized?, keyUid?, instanceUid?, secureChannel?, pinRetries?, taproot?, identity?, trustedByPerson?, paired, error?, untrusted? }] }`.
-  `secureChannel` is 1 for a 3.x card and 2 for a 4.0 one; only a 4.0 card tells `pinRetries`
-  before its PIN. `identity` is a 4.0 card's identity key; `untrusted` is the identity key of a
-  card refused because Keycard didn't sign it.
+- `cards`: the readers holding a card, and what each card told before any PIN:
+  `{ ok, cards: [{ reader, version?, adminId?, capabilities?, freePairingSlots?, initialized?, keyUid?, instanceUid?, secureChannel?, pinRetries?, pukRetries?, taproot?, identity?, trustedByPerson?, paired, error?, untrusted? }] }`.
+  `adminId` names the physical card, as `administer` takes it in `cardId`; `capabilities` and
+  `freePairingSlots` are the applet's capability flags and its free pairing slots, as SELECT
+  gives them. `secureChannel` is 1 for a 3.x card and 2 for a 4.0 one. `pinRetries` and
+  `pukRetries` are the PIN's and the PUK's tries left, 0 once blocked, as of the last read of the
+  card: on insertion and after each session of this module. A 4.0 card tells both, the PIN's being
+  those of [the PIN that opened it last](#accounts); a 3.x one only while this module holds a
+  pairing that opens its secure channel; a card not set up tells neither. Should a 4.0 card's
+  secure channel not open, `pinRetries` is what its SELECT said and `pukRetries` is absent.
+  `identity` is a 4.0 card's identity key; `untrusted` is the identity key of a card refused
+  because Keycard didn't sign it.
 - `readers`: every connected reader, `{ ok, readers: [{ reader, card }], service, os }`, so an empty
   reader can be told from no reader. `service` says why there may be none: `ok`, `not_installed`
   (Linux: no pcsc-lite on the host), `not_loadable` (Linux: its library is there but doesn't load),
@@ -154,7 +165,7 @@ For the Keycard's app:
   plugged in) or `not_allowed` (pcscd refuses the process: polkit allows only the active desktop
   session); `os` is
   `{ platform, id, idLike, ostree }` (`ostree`: an image-based system; `platform` from `std::env::consts::OS`, `id`/`idLike` from
-  /etc/os-release on Linux), for the install command. `pukRetries` needs a secure channel: `administer`'s `status` gives it.
+  /etc/os-release on Linux), for the install command.
 - `add_accounts`: `{ families, chain?, account?, label?, reader?, cardId?, pin }` → `{ ok, job }`, once the PIN
   is verified. `chain` is `main` or `test`, `test` by default; `reader` is needed only when more
   than one holds a Keycard. `cardId` optionally pins the physical identity and is checked before PIN verification.
@@ -206,6 +217,9 @@ The tests check, with `KEYCARD_SIMULATOR` naming a 4.0 card and `KEYCARD_SIMULAT
   bitcoin/bips;
 - every account passes the conformance suite, on both cards;
 - a wrong PIN counts down, a blocked one is unblocked with the PUK, and the PIN changes;
+- `cards` tells the PIN's and the PUK's tries left after each session, on both cards, and neither
+  for a card not set up or a 3.x one not paired; a 4.0 card whose secure channel fails still tells
+  its SELECT's PIN tries, and a blocked card's connection is not available to the signer manager;
 - the alternate PIN, and a card with another key, sign nothing for the account;
 - a Bitcoin item outside its account is refused;
 - a 3.x card signs only once paired, and refuses taproot;

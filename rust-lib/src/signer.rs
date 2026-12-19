@@ -221,7 +221,7 @@ pub struct Added {
     pub error: Option<String>,
 }
 
-/// A reader holding a card, and what its SELECT told.
+/// A reader holding a card, and what the card told before any PIN.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Present {
@@ -553,7 +553,7 @@ impl Shared {
         })
     }
 
-    /// SELECT the card and, once persistence is ready, pair a new 3.x card if possible.
+    /// Runs on insertion and after each session, so `cards` stays fresh without the person.
     fn probe(&self, slot: &crate::link::Slot) -> Present {
         let looked = self
             .readers
@@ -565,7 +565,12 @@ impl Shared {
                 let error = self.pair_default(&mut c).err().map(|e| {
                     format!("Automatic pairing could not complete: {e}. Pair this card manually.")
                 });
-                (Some(c.info()), error, None)
+                let mut info = c.info();
+                if let Ok(status) = self.open_channel(&mut c).and_then(|()| c.status()) {
+                    info.pin_retries = Some(status.pin_retry_count());
+                    info.puk_retries = Some(status.puk_retry_count());
+                }
+                (Some(info), error, None)
             }
             Err(CardError::Untrusted(identity)) => {
                 (None, Some(CardError::Untrusted(None).to_string()), identity)
@@ -642,8 +647,7 @@ impl Shared {
         }
     }
 
-    /// A session may change what the card's SELECT says, its pairing or its PIN tries, while the
-    /// reader's epoch stays: read it again at the next look.
+    /// A session may change what the card tells while the reader's epoch stays: read it again.
     fn reread(&self, reader: &str) {
         for p in lock(&self.cards).iter_mut().filter(|p| p.reader == reader) {
             p.epoch = None;
@@ -699,6 +703,15 @@ impl Shared {
         }
     }
 
+    fn open_channel(&self, card: &mut Card) -> Result<(), CardError> {
+        let pairing = card
+            .info()
+            .instance_uid
+            .as_deref()
+            .and_then(|uid| lock(&self.store).pairing(uid));
+        card.open(pairing)
+    }
+
     /// Select the card in `reader` and open its secure channel.
     fn open(&self, reader: &str) -> Result<Card, CardError> {
         let channel = self
@@ -706,12 +719,7 @@ impl Shared {
             .connect(reader, false)
             .map_err(CardError::Link)?;
         let mut card = Card::select(channel, self.readers.trusted_cas(), self.trusted())?;
-        let pairing = card
-            .info()
-            .instance_uid
-            .as_deref()
-            .and_then(|uid| lock(&self.store).pairing(uid));
-        card.open(pairing)?;
+        self.open_channel(&mut card)?;
         Ok(card)
     }
 
@@ -1070,7 +1078,7 @@ impl KeycardSigner {
         self.s.events.accounts_changed(count);
     }
 
-    /// The readers holding a card, and what each card's SELECT told.
+    /// The readers holding a card, and what each card told before any PIN.
     pub fn cards(&self) -> Vec<Present> {
         self.s.refresh_if_idle();
         lock(&self.s.cards).clone()
@@ -1555,8 +1563,8 @@ impl KeycardSigner {
             .put_pairing(&uid, &pairing)
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         drop(card);
-        drop(_hold);
         self.s.reread(&reader);
+        drop(_hold);
         self.s.refresh_cards();
         Ok(())
     }
@@ -1789,6 +1797,7 @@ mod grouping_tests {
             instance_uid: (!v2).then(|| id.into()),
             secure_channel: if v2 { 2 } else { 1 },
             pin_retries: None,
+            puk_retries: None,
             taproot: v2,
             identity: v2.then(|| id.into()),
             trusted_by_person: false,
