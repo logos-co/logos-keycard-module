@@ -75,8 +75,8 @@ pub trait KeycardModule: Send + Sync + 'static {
     fn change_pin(&self, params_json: String) -> String;
     /// Set a new PIN with the PUK: `{ reader?, puk, newPin }` → `{ ok }`.
     fn unblock_pin(&self, params_json: String) -> String;
-    /// Trust a 4.0 card Keycard didn't sign, by the identity `cards` shows as `untrusted`:
-    /// `{ reader?, identity }` → `{ ok }`.
+    /// Trust a 4.0 card Keycard didn't sign, by the identity `cards` shows as `untrusted`, once
+    /// the card proves it holds it: `{ reader?, identity }` → `{ ok }`.
     fn trust_card(&self, params_json: String) -> String;
     /// Stop trusting such a card: `{ ok, removed }`.
     fn forget_card(&self, identity: String) -> String;

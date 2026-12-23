@@ -1585,11 +1585,18 @@ impl KeycardSigner {
     }
 
     /// Trust a 4.0 card Keycard didn't sign, as the person decides in the Keycard app: from now
-    /// on it is used like a genuine one. Only a card in a reader now, refused with this identity,
-    /// can be trusted; any other card Keycard didn't sign is still refused.
+    /// on it is used like a genuine one. Only a card in a reader now, refused with this identity
+    /// and proving it holds it, can be trusted; any other card Keycard didn't sign is still
+    /// refused.
     pub fn trust_card(&self, req: TrustRequest) -> Result<(), SignerError> {
         self.s.refresh_if_idle();
         let identity = req.identity.trim().to_ascii_lowercase();
+        let absent = || {
+            err(
+                ErrorCode::Invalid,
+                "no card refused with this identity is in a reader",
+            )
+        };
         let reader = lock(&self.s.cards)
             .iter()
             .find(|p| {
@@ -1597,16 +1604,35 @@ impl KeycardSigner {
                     && req.reader.as_deref().is_none_or(|r| r == p.reader)
             })
             .map(|p| p.reader.clone())
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::Invalid,
-                    "no card refused with this identity is in a reader",
-                )
+            .ok_or_else(absent)?;
+        let hold = self.s.hold()?;
+        let mut trusted = self.s.trusted();
+        trusted.extend(
+            hex::decode(&identity)
+                .ok()
+                .and_then(|key| <[u8; 33]>::try_from(key).ok()),
+        );
+        let channel = self
+            .s
+            .readers
+            .connect(&reader, false)
+            .map_err(|e| card_error(CardError::Link(e)))?;
+        let mut card =
+            Card::select(channel, self.s.readers.trusted_cas(), trusted).map_err(|e| match e {
+                CardError::Untrusted(_) | CardError::NotKeycard => absent(),
+                other => card_error(other),
             })?;
+        if card.info().identity.as_deref() != Some(identity.as_str()) {
+            return Err(absent());
+        }
+        // Kept before the proof, the trust would outlive a card that fails it.
+        card.prove().map_err(card_error)?;
+        drop(card);
         lock(&self.s.store)
             .trust(&identity)
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         self.s.reread(&reader);
+        drop(hold);
         self.s.refresh_cards();
         Ok(())
     }
@@ -2359,6 +2385,29 @@ mod grouping_tests {
             .unwrap_err()
             .message
             .contains("busy"));
+    }
+
+    #[test]
+    fn trusting_a_card_is_refused_during_an_active_operation() {
+        let identity = format!("02{}", "11".repeat(32));
+        let signer = KeycardSigner::new(Box::new(NoReaders), Store::new(), Box::new(Quiet));
+        *lock(&signer.s.cards) = vec![Present {
+            reader: "reader".into(),
+            epoch: Some(1),
+            card: None,
+            paired: false,
+            error: None,
+            untrusted: Some(identity.clone()),
+        }];
+        let _hold = signer.s.hold().unwrap();
+        let refused = signer
+            .trust_card(TrustRequest {
+                reader: None,
+                identity,
+            })
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Busy, "{refused:?}");
+        assert!(lock(&signer.s.store).trusted().is_empty());
     }
 
     #[test]

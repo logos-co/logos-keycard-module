@@ -8,6 +8,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -414,6 +415,12 @@ fn selected(apdu: &[u8], answer: &[u8]) -> bool {
     apdu.starts_with(&[0x00, 0xa4]) && answer.len() > 102 && answer.ends_with(&[0x90, 0x00])
 }
 
+/// Put `certificate` in SELECT's answer, in place of the card's.
+fn show(answer: &mut [u8], certificate: &[u8; 98]) {
+    let at = answer.len() - 100;
+    answer[at..at + 98].copy_from_slice(certificate);
+}
+
 /// OPEN SECURE CHANNEL's answer from a 4.0 card: its key for the session, then its signature.
 fn opened(apdu: &[u8], answer: &[u8]) -> bool {
     apdu.get(1) == Some(&0x10) && answer.len() > 67 && answer.ends_with(&[0x90, 0x00])
@@ -495,8 +502,7 @@ fn a_card_showing_another_cards_certificate_or_none_is_refused() {
     let borrowed = forged(&addr, |apdu, mut answer| {
         if selected(apdu, &answer) {
             let theirs = sim::certificate_by(&Setup::default().ca, &sim::OTHER_IDENTITY_SECRET);
-            let at = answer.len() - 100;
-            answer[at..at + 98].copy_from_slice(&theirs);
+            show(&mut answer, &theirs);
         }
         Some(answer)
     });
@@ -820,6 +826,126 @@ fn a_card_keycard_did_not_sign_is_used_only_once_the_person_trusts_it() {
     let other = k.cards().remove(0);
     assert!(other.card.is_none(), "{other:?}");
     assert!(other.untrusted.is_some() && other.untrusted != Some(identity));
+}
+
+#[test]
+fn a_card_that_does_not_prove_its_identity_is_not_trusted() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let not_trusted = |link: &str, what: &str| {
+        let k = first_look(link);
+        let identity = k.cards().remove(0).untrusted.expect(what);
+        let refusal = k
+            .trust_card(TrustRequest {
+                reader: None,
+                identity: identity.clone(),
+            })
+            .expect_err(what);
+        let card = k.cards().remove(0);
+        assert_eq!(
+            card.untrusted.as_ref(),
+            Some(&identity),
+            "{what}: still to trust"
+        );
+        assert!(!k.forget_card(&identity).unwrap(), "{what}: no trust kept");
+        refusal.message
+    };
+
+    sim::fresh(&addr).expect("a fresh card");
+    let theirs = sim::certificate_by(&sim::OTHER_CA_SECRET, &sim::OTHER_IDENTITY_SECRET);
+    sim::identify(&addr, &theirs, &Setup::default().identity).expect("an identity");
+    let counterfeit = "one whose certificate names a key it doesn't hold";
+    assert_eq!(not_trusted(&addr, counterfeit), UNPROVEN);
+
+    let unsigned = Setup {
+        ca: sim::OTHER_CA_SECRET,
+        identity: sim::OTHER_IDENTITY_SECRET,
+        ..Setup::default()
+    };
+    let _k = rig(&addr, &unsigned);
+    for (what, forge) in [
+        ("one that refuses the handshake", refusing as Forgery),
+        ("one whose link drops", dropping),
+    ] {
+        assert_ne!(not_trusted(&forged(&addr, forge), what), UNPROVEN, "{what}");
+    }
+}
+
+#[test]
+fn no_card_is_trusted_in_the_place_of_the_one_refused() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    static SWAPPED: AtomicBool = AtomicBool::new(false);
+    fn unsigned_for(identity: &[u8; 32]) -> [u8; 98] {
+        sim::certificate_by(&sim::OTHER_CA_SECRET, identity)
+    }
+    /// A card refused at its first SELECT, then one whose SELECT answers `next`.
+    fn swapped(apdu: &[u8], mut answer: Vec<u8>, next: fn(Vec<u8>) -> Vec<u8>) -> Vec<u8> {
+        if !selected(apdu, &answer) {
+            return answer;
+        }
+        if SWAPPED.swap(true, Ordering::SeqCst) {
+            return next(answer);
+        }
+        show(&mut answer, &unsigned_for(&sim::OTHER_IDENTITY_SECRET));
+        answer
+    }
+    let _k = rig(&addr, &Setup::default());
+    let swaps: [(&str, Forgery); 3] = [
+        ("a genuine card took its place", |apdu, answer| {
+            Some(swapped(apdu, answer, |genuine| genuine))
+        }),
+        (
+            "another card Keycard didn't sign took its place",
+            |apdu, answer| {
+                Some(swapped(apdu, answer, |mut other| {
+                    show(&mut other, &unsigned_for(&[0x3c; 32]));
+                    other
+                }))
+            },
+        ),
+        (
+            "a card that is no Keycard took its place",
+            |apdu, answer| Some(swapped(apdu, answer, |_| vec![0x6a, 0x82])),
+        ),
+    ];
+    for (what, forge) in swaps {
+        SWAPPED.store(false, Ordering::SeqCst);
+        let k = first_look(&forged(&addr, forge));
+        let identity = k.cards().remove(0).untrusted.expect("refused at first");
+        let refusal = k
+            .trust_card(TrustRequest {
+                reader: None,
+                identity: identity.clone(),
+            })
+            .expect_err(what);
+        assert_eq!(refusal.code, ErrorCode::Invalid, "{what}: {refusal:?}");
+        assert!(!k.forget_card(&identity).unwrap(), "{what}: no trust kept");
+    }
+}
+
+#[test]
+fn a_card_not_set_up_is_trusted_once_it_proves_its_identity() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    sim::fresh(&addr).expect("a fresh card");
+    let its_own = sim::certificate_by(&sim::OTHER_CA_SECRET, &sim::OTHER_IDENTITY_SECRET);
+    sim::identify(&addr, &its_own, &sim::OTHER_IDENTITY_SECRET).expect("an identity");
+    let k = first_look(&addr);
+    let identity = k.cards().remove(0).untrusted.expect("refused at first");
+    k.trust_card(TrustRequest {
+        reader: None,
+        identity,
+    })
+    .expect("trusted");
+    let info = k.cards().remove(0).card.expect("listed once trusted");
+    assert!(!info.initialized && info.trusted_by_person, "{info:?}");
+    admin(
+        &k,
+        "initialize",
+        serde_json::json!({"newPin":PIN,"puk":PUK}),
+    );
+    assert_eq!(tries(&k), (Some(3), Some(5)), "set up once trusted");
 }
 
 #[test]

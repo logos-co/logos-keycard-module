@@ -36,8 +36,10 @@ secure channels:
 person loaded the applet onto, or a counterfeit. `cards` lists it with that error and its identity
 key as `untrusted`, and nothing else is done with it. The person may still trust that one card in
 the Keycard app (`trust_card`), after a warning that a counterfeit could keep their PIN or their
-keys. Its identity key is then kept in `trusted_cards.json`, and keycard-rs accepts it in place of a
-CA's signature. The secure channel still proves the card holds that identity, so any other card
+keys. Only once the card proves it holds that identity, by the handshake below, is its identity key
+kept in `trusted_cards.json`, where keycard-rs accepts it in place of a CA's signature. A card that
+fails the proof, or whose handshake doesn't complete, is not trusted and stays listed as
+`untrusted`. The secure channel still proves the card holds that identity, so any other card
 Keycard didn't sign is still refused. `cards` marks a trusted one `trustedByPerson`, and
 `forget_card` refuses it again.
 
@@ -49,9 +51,9 @@ session key that doesn't parse, an answer too short for both, or no certificate 
 `cards` lists it with that error and nothing else, without `untrusted`: there is no identity the
 person could trust. A session with such a card ends there too, before the PIN is sent. A status word
 in place of the answer, an answer with no status word, or a lost link proves nothing either way and
-leaves the card listed. The read for `cards` makes this check on every 4.0 card, set up or not.
-Setting a card up starts with the same handshake, so the new PIN and PUK are not sent to a card that
-fails it.
+leaves the card listed. The read for `cards` makes this check on every 4.0 card it hasn't already
+refused as one Keycard didn't sign, set up or not. Setting a card up starts with the same
+handshake, so the new PIN and PUK are not sent to a card that fails it.
 
 | Status word | Means | The module answers |
 |---|---|---|
@@ -200,7 +202,7 @@ For the Keycard's app:
 - `change_pin`: `{ reader?, pin, newPin }` → `{ ok }`.
 - `unblock_pin`: `{ reader?, puk, newPin }` → `{ ok }`.
 - `trust_card`: `{ reader?, identity }` → `{ ok }`. Only a card refused with that identity, in a
-  reader now, can be trusted.
+  reader now, and proving it holds it, can be trusted.
 - `forget_card`: the identity key → `{ ok, removed }`.
 
 Who may call which comes from module identity in the new core.
@@ -240,7 +242,10 @@ The tests check, with `KEYCARD_SIMULATOR` naming a 4.0 card and `KEYCARD_SIMULAT
 - a Bitcoin item outside its account is refused;
 - a 3.x card signs only once paired, and refuses taproot;
 - a card Keycard didn't sign is used only once the person trusts it, and is refused again once
-  forgotten, while another such card stays refused;
+  forgotten, while another such card stays refused; one not set up is trusted too, and can then be
+  set up;
+- such a card that doesn't prove its identity, or whose handshake doesn't complete, is not trusted
+  and stays listed as `untrusted`, and no card is trusted in the place of the one refused;
 - a 4.0 card that shows another card's certificate or none, or whose handshake answer proves
   nothing, is refused and offers no connection, and so is one not set up whose certificate names a
   key it doesn't hold, while one that refuses the handshake or loses the link stays listed, set up
