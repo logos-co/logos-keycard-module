@@ -2439,6 +2439,27 @@ mod grouping_tests {
         assert_eq!(store.cards()[0].name, "Original");
         std::fs::remove_file(dir).unwrap();
     }
+
+    #[test]
+    fn failed_save_does_not_change_the_trusted_cards_in_memory() {
+        let dir = std::env::temp_dir().join(format!("keycard-trust-fail-{}", std::process::id()));
+        let (kept, lost) = (
+            format!("02{}", "11".repeat(32)),
+            format!("03{}", "22".repeat(32)),
+        );
+        let mut store = Store::open(&dir).unwrap();
+        store.trust(&kept).unwrap();
+        let trusted = vec![<[u8; 33]>::try_from(hex::decode(&kept).unwrap()).unwrap()];
+        assert_eq!(store.trusted(), trusted, "trusted");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "not a directory").unwrap();
+        assert!(store.trust(&lost).is_err());
+        assert_eq!(store.trusted(), trusted, "not trusted");
+        assert!(store.untrust(&kept).is_err());
+        assert_eq!(store.trusted(), trusted, "still trusted");
+        std::fs::remove_file(dir).unwrap();
+    }
+
     #[test]
     fn account_names_persist_clear_and_roll_back_on_failed_write() {
         let dir = std::env::temp_dir().join(format!("keycard-account-name-{}", std::process::id()));
