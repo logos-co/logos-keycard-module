@@ -16,7 +16,10 @@ for a 3.x card only, the pairing key its secure channel needs, readable by this 
 PC/SC: pcsc-lite's `pcscd` on Linux, the system's smart-card service on macOS and Windows. A card in
 a USB reader or on an NFC one is the same to it. Each operation is one session: SELECT the Keycard
 applet, open the secure channel, verify the PIN, send the commands, then reset the card, so no
-verified PIN outlives the session.
+verified PIN outlives the session. Reading a card for `cards` is lighter: SELECT, a new 3.x card's
+default pairing as below, then GET STATUS over the secure channel, where it opens without the
+person. A 4.0 card not set up has no status yet: its secure channel is opened all the same, for the
+proof of its identity. No PIN is verified, so the card isn't reset afterwards.
 
 [keycard-rs](https://github.com/keycard-tech/keycard-rs) speaks the applet's commands and both
 secure channels:
@@ -33,10 +36,24 @@ secure channels:
 person loaded the applet onto, or a counterfeit. `cards` lists it with that error and its identity
 key as `untrusted`, and nothing else is done with it. The person may still trust that one card in
 the Keycard app (`trust_card`), after a warning that a counterfeit could keep their PIN or their
-keys. Its identity key is then kept in `trusted_cards.json`, and keycard-rs accepts it in place of a
-CA's signature. The secure channel still proves the card holds that identity, so any other card
+keys. Only once the card proves it holds that identity, by the handshake below, is its identity key
+kept in `trusted_cards.json`, where keycard-rs accepts it in place of a CA's signature. A card that
+fails the proof, or whose handshake doesn't complete, is not trusted and stays listed as
+`untrusted`. The secure channel still proves the card holds that identity, so any other card
 Keycard didn't sign is still refused. `cards` marks a trusted one `trustedByPerson`, and
 `forget_card` refuses it again.
+
+**A card that doesn't prove its identity.** SELECT gives the certificate to anyone, so a counterfeit
+can show a genuine card's. The proof is the secure channel's handshake: the card signs it with the
+identity key its certificate names, and keycard-rs checks that signature as the channel opens. A 4.0
+card whose answer fails the check is refused: a signature that isn't that key's, a signature or a
+session key that doesn't parse, an answer too short for both, or no certificate to check against.
+`cards` lists it with that error and nothing else, without `untrusted`: there is no identity the
+person could trust. A session with such a card ends there too, before the PIN is sent. A status word
+in place of the answer, an answer with no status word, or a lost link proves nothing either way and
+leaves the card listed. The read for `cards` makes this check on every 4.0 card it hasn't already
+refused as one Keycard didn't sign, set up or not. Setting a card up starts with the same
+handshake, so the new PIN and PUK are not sent to a card that fails it.
 
 | Status word | Means | The module answers |
 |---|---|---|
@@ -68,13 +85,15 @@ marks such a wallet `locked`, so the app can say why its accounts are missing. T
 trusted identities and remembered cards stay plain: they are needed before the PIN. An account is `available` while
 a card with that key UID is in a reader. The module looks at the readers every second and a half,
 reads a card when it is inserted and again after each of its own sessions, which can change the
-card's pairing or its PIN tries, and announces a change with `signer_changed` and
+card's pairing or its PIN and PUK tries, and announces a change with `signer_changed` and
 `signer_accounts_changed`. `remove_account` stops offering an account.
 
 **The alternate PIN.** Applet 4.0 has a second PIN that opens a decoy wallet: the same master key with
 another chain code, so every derived key differs while the key UID stays the same. Without one given
 at INIT, the card takes the PUK's first six digits. An account offered under one PIN and signed under
-the other fails with `unavailable`, naming this, since the card's key is not the account's.
+the other fails with `unavailable`, naming this, since the card's key is not the account's. A 4.0
+card tells the tries of the PIN that opened it last: after the alternate PIN, `pinRetries` in
+`cards` is that PIN's, and the main PIN may be blocked while it is above 0.
 
 ## The seed's unlock key
 
@@ -142,11 +161,20 @@ The signer interface's methods, as `docs/interface.md` there specifies them:
 
 For the Keycard's app:
 
-- `cards`: the readers holding a card, and what each card's SELECT told:
-  `{ ok, cards: [{ reader, version?, initialized?, keyUid?, instanceUid?, secureChannel?, pinRetries?, taproot?, identity?, trustedByPerson?, paired, error?, untrusted? }] }`.
-  `secureChannel` is 1 for a 3.x card and 2 for a 4.0 one; only a 4.0 card tells `pinRetries`
-  before its PIN. `identity` is a 4.0 card's identity key; `untrusted` is the identity key of a
-  card refused because Keycard didn't sign it.
+- `cards`: the readers holding a card, and what each card told before any PIN:
+  `{ ok, cards: [{ reader, version?, adminId?, capabilities?, freePairingSlots?, initialized?, keyUid?, instanceUid?, secureChannel?, pinRetries?, pukRetries?, taproot?, identity?, trustedByPerson?, paired, error?, untrusted? }] }`.
+  `adminId` names the physical card, as `administer` takes it in `cardId`; `capabilities` and
+  `freePairingSlots` are the applet's capability flags and its free pairing slots, as SELECT
+  gives them. `secureChannel` is 1 for a 3.x card and 2 for a 4.0 one. `pinRetries` and
+  `pukRetries` are the PIN's and the PUK's tries left, 0 once blocked, as of the last read of the
+  card: on insertion and after each session of this module. A 4.0 card tells both, the PIN's being
+  those of [the PIN that opened it last](#accounts); a 3.x one only while this module holds a
+  pairing that opens its secure channel; a card not set up tells neither. Should a 4.0 card's
+  secure channel not open for a status word or a lost link, `pinRetries` is what its SELECT said
+  and `pukRetries` is absent.
+  `identity` is a 4.0 card's identity key; `untrusted` is the identity key of a card refused
+  because Keycard didn't sign it. A refused card has only `reader`, `paired` and `error`: with
+  `untrusted` if Keycard didn't sign it, without if it [didn't prove its identity](#the-link).
 - `readers`: every connected reader, `{ ok, readers: [{ reader, card }], service, os }`, so an empty
   reader can be told from no reader. `service` says why there may be none: `ok`, `not_installed`
   (Linux: no pcsc-lite on the host), `not_loadable` (Linux: its library is there but doesn't load),
@@ -154,7 +182,7 @@ For the Keycard's app:
   plugged in) or `not_allowed` (pcscd refuses the process: polkit allows only the active desktop
   session); `os` is
   `{ platform, id, idLike, ostree }` (`ostree`: an image-based system; `platform` from `std::env::consts::OS`, `id`/`idLike` from
-  /etc/os-release on Linux), for the install command. `pukRetries` needs a secure channel: `administer`'s `status` gives it.
+  /etc/os-release on Linux), for the install command.
 - `add_accounts`: `{ families, chain?, account?, label?, reader?, cardId?, pin }` → `{ ok, job }`, once the PIN
   is verified. `chain` is `main` or `test`, `test` by default; `reader` is needed only when more
   than one holds a Keycard. `cardId` optionally pins the physical identity and is checked before PIN verification.
@@ -174,7 +202,7 @@ For the Keycard's app:
 - `change_pin`: `{ reader?, pin, newPin }` → `{ ok }`.
 - `unblock_pin`: `{ reader?, puk, newPin }` → `{ ok }`.
 - `trust_card`: `{ reader?, identity }` → `{ ok }`. Only a card refused with that identity, in a
-  reader now, can be trusted.
+  reader now, and proving it holds it, can be trusted.
 - `forget_card`: the identity key → `{ ok, removed }`.
 
 Who may call which comes from module identity in the new core.
@@ -206,11 +234,22 @@ The tests check, with `KEYCARD_SIMULATOR` naming a 4.0 card and `KEYCARD_SIMULAT
   bitcoin/bips;
 - every account passes the conformance suite, on both cards;
 - a wrong PIN counts down, a blocked one is unblocked with the PUK, and the PIN changes;
+- `cards` tells the PIN's and the PUK's tries left after each session, on both cards, and neither
+  for a card not set up or a 3.x one not paired; a 4.0 card that refuses the handshake or loses
+  the link still tells its SELECT's PIN tries, and a blocked card's connection is not available to
+  the signer manager;
 - the alternate PIN, and a card with another key, sign nothing for the account;
 - a Bitcoin item outside its account is refused;
 - a 3.x card signs only once paired, and refuses taproot;
 - a card Keycard didn't sign is used only once the person trusts it, and is refused again once
-  forgotten, while another such card stays refused.
+  forgotten, while another such card stays refused; one not set up is trusted too, and can then be
+  set up;
+- such a card that doesn't prove its identity, or whose handshake doesn't complete, is not trusted
+  and stays listed as `untrusted`, and no card is trusted in the place of the one refused;
+- a 4.0 card that shows another card's certificate or none, or whose handshake answer proves
+  nothing, is refused and offers no connection, and so is one not set up whose certificate names a
+  key it doesn't hold, while one that refuses the handshake or loses the link stays listed, set up
+  or not.
 
 ## By hand, with a Keycard
 

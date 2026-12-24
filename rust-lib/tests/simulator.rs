@@ -5,14 +5,17 @@
 
 #![cfg(feature = "simulator")]
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
 use bitcoin::secp256k1::Secp256k1;
 use keycard_module::accounts;
-use keycard_module::link::Simulator;
+use keycard_module::link::{Simulator, TcpLink};
 use keycard_module::signer::{
     AddEntry, AddRequest, ChangePinRequest, KeycardSigner, PairRequest, Quiet, TrustRequest,
     UnblockRequest,
@@ -283,25 +286,336 @@ fn a_blocked_pin_is_unblocked_with_the_puk() {
         new_pin: Secret::new("111111"),
     });
     assert_eq!(wrong.unwrap_err().code, ErrorCode::WrongSecret);
+    assert_eq!(tries(&k), (Some(0), Some(4)));
     k.unblock_pin(UnblockRequest {
         reader: None,
         puk: Secret::new(PUK),
         new_pin: Secret::new("111111"),
     })
     .expect("unblocked");
-    let job = k
-        .sign(request(&evm, Some("111111")))
-        .expect("signs with the new PIN");
-    assert_eq!(settle(&mut k, &job), JobState::Done);
+    assert_eq!(tries(&k), (Some(3), Some(5)));
+    its_tries_follow_a_signature(&mut k, &evm, "111111");
 
+    let wrong = k.change_pin(ChangePinRequest {
+        reader: None,
+        pin: Secret::new("000000"),
+        new_pin: Secret::new(PIN),
+    });
+    assert_eq!(wrong.unwrap_err().code, ErrorCode::WrongSecret);
+    assert_eq!(tries(&k), (Some(2), Some(5)));
     k.change_pin(ChangePinRequest {
         reader: None,
         pin: Secret::new("111111"),
         new_pin: Secret::new(PIN),
     })
     .expect("PIN changed back");
+    assert_eq!(tries(&k), (Some(3), Some(5)));
     let job = k.sign(request(&evm, Some(PIN))).expect("signs");
     assert_eq!(settle(&mut k, &job), JobState::Done);
+}
+
+/// Through JSON, so the names on the wire are checked too.
+fn tries(k: &KeycardSigner) -> (Option<u64>, Option<u64>) {
+    let entry = serde_json::to_value(k.cards().remove(0)).expect("a cards entry");
+    (entry["pinRetries"].as_u64(), entry["pukRetries"].as_u64())
+}
+
+fn available(k: &KeycardSigner) -> bool {
+    k.routing_connections()["connections"][0]["available"] == true
+}
+
+fn its_tries_follow_a_signature(k: &mut KeycardSigner, account: &Account, pin: &str) {
+    assert!(k.sign(request(account, Some("000000"))).is_err());
+    assert_eq!(tries(k), (Some(2), Some(5)));
+    let job = k.sign(request(account, Some(pin))).expect("signs");
+    assert_eq!(settle(k, &job), JobState::Done);
+    assert_eq!(
+        tries(k),
+        (Some(3), Some(5)),
+        "the right PIN gives the tries back"
+    );
+}
+
+fn its_tries_follow_each_session(k: &KeycardSigner) {
+    assert_eq!(tries(k), (Some(3), Some(5)));
+    for left in [2, 1, 0] {
+        let wrong = admin_request(
+            k,
+            "change_pin",
+            serde_json::json!({"pin":"999999","newPin":"234567"}),
+        );
+        assert!(k.administer(wrong).is_err());
+        assert_eq!(tries(k), (Some(left), Some(5)));
+        assert_eq!(available(k), left > 0, "a blocked card takes no request");
+    }
+    let wrong = admin_request(
+        k,
+        "unblock_pin",
+        serde_json::json!({"puk":"000000000000","newPin":"234567"}),
+    );
+    assert!(k.administer(wrong).is_err());
+    assert_eq!(tries(k), (Some(0), Some(4)));
+    admin(
+        k,
+        "unblock_pin",
+        serde_json::json!({"puk":PUK,"newPin":"234567"}),
+    );
+    assert_eq!(tries(k), (Some(3), Some(5)));
+    assert!(available(k));
+}
+
+#[test]
+fn cards_tell_the_pin_and_puk_tries_left() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let k = rig(&addr, &Setup::default());
+    its_tries_follow_each_session(&k);
+    admin(
+        &k,
+        "factory_reset",
+        serde_json::json!({"confirmation":"RESET"}),
+    );
+    assert_eq!(tries(&k), (None, None), "a card not set up has no PIN");
+}
+
+/// What a forged card answers to a command, given the card's own answer: `None` drops the link.
+type Forgery = fn(&[u8], Vec<u8>) -> Option<Vec<u8>>;
+
+/// A link to the card at `addr` whose answers go through `forge`.
+fn forged(addr: &str, forge: Forgery) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let here = listener.local_addr().expect("its address").to_string();
+    let addr = addr.to_string();
+    std::thread::spawn(move || {
+        while let Ok((client, _)) = listener.accept() {
+            let addr = addr.clone();
+            std::thread::spawn(move || relay(client, &addr, forge));
+        }
+    });
+    here
+}
+
+fn relay(mut client: TcpStream, addr: &str, forge: Forgery) -> std::io::Result<()> {
+    let mut card = TcpLink::connect(addr)?;
+    loop {
+        let mut len = [0u8; 4];
+        client.read_exact(&mut len)?;
+        let mut apdu = vec![0u8; u32::from_be_bytes(len) as usize];
+        client.read_exact(&mut apdu)?;
+        let Some(answer) = forge(&apdu, card.exchange(&apdu)?) else {
+            return Ok(());
+        };
+        client.write_all(&((answer.len() - 2) as u32).to_be_bytes())?;
+        client.write_all(&answer)?;
+    }
+}
+
+/// SELECT's answer, when the card gave one.
+fn selected(apdu: &[u8], answer: &[u8]) -> bool {
+    apdu.starts_with(&[0x00, 0xa4]) && answer.len() > 102 && answer.ends_with(&[0x90, 0x00])
+}
+
+/// Put `certificate` in SELECT's answer, in place of the card's.
+fn show(answer: &mut [u8], certificate: &[u8; 98]) {
+    let at = answer.len() - 100;
+    answer[at..at + 98].copy_from_slice(certificate);
+}
+
+/// OPEN SECURE CHANNEL's answer from a 4.0 card: its key for the session, then its signature.
+fn opened(apdu: &[u8], answer: &[u8]) -> bool {
+    apdu.get(1) == Some(&0x10) && answer.len() > 67 && answer.ends_with(&[0x90, 0x00])
+}
+
+/// A card that answers OPEN SECURE CHANNEL with a status word.
+fn refusing(apdu: &[u8], answer: Vec<u8>) -> Option<Vec<u8>> {
+    Some(if apdu.get(1) == Some(&0x10) {
+        vec![0x6f, 0x00]
+    } else {
+        answer
+    })
+}
+
+/// A card whose link drops at OPEN SECURE CHANNEL.
+fn dropping(apdu: &[u8], answer: Vec<u8>) -> Option<Vec<u8>> {
+    (apdu.get(1) != Some(&0x10)).then_some(answer)
+}
+
+/// What a module that never saw the card behind `link` lists for it.
+fn first_look(link: &str) -> KeycardSigner {
+    KeycardSigner::new(
+        Box::new(Simulator::new(link)),
+        Store::new(),
+        Box::new(Quiet),
+    )
+}
+
+#[test]
+fn a_card_whose_channel_fails_tells_the_pin_tries_of_its_select() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let k = rig(&addr, &Setup::default());
+    let (refusing, dropping) = (forged(&addr, refusing), forged(&addr, dropping));
+    let seen = || {
+        let seen = [&refusing, &dropping].map(|link| tries(&first_look(link)));
+        assert_eq!(seen[0], seen[1], "a refusal and a lost link read alike");
+        seen[0]
+    };
+    assert_eq!(seen(), (Some(3), None));
+    for _ in 0..3 {
+        let wrong = admin_request(
+            &k,
+            "change_pin",
+            serde_json::json!({"pin":"999999","newPin":"234567"}),
+        );
+        assert!(k.administer(wrong).is_err());
+    }
+    assert_eq!(seen(), (Some(0), None));
+}
+
+const UNPROVEN: &str = "this card did not prove its identity: it may not be genuine";
+
+fn refused_as_unproven(link: &str, what: &str) {
+    let k = first_look(link);
+    let card = k.cards().remove(0);
+    assert!(card.card.is_none(), "{what}: {card:?}");
+    assert_eq!(card.error.as_deref(), Some(UNPROVEN), "{what}");
+    assert!(card.untrusted.is_none(), "{what}: nothing to trust");
+    assert_eq!(
+        k.routing_connections()["connections"],
+        serde_json::json!([]),
+        "{what}: no connection to send a request to"
+    );
+    assert!(
+        exported(&k, add_request(vec![Family::Evm], Chain::Test)).is_err(),
+        "{what}"
+    );
+}
+
+#[test]
+fn a_card_showing_another_cards_certificate_or_none_is_refused() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let k = rig(&addr, &Setup::default());
+    assert!(k.cards()[0].card.is_some(), "the card itself is genuine");
+
+    // Another card's certificate, which Keycard's CA signed too, as a counterfeit would show.
+    let borrowed = forged(&addr, |apdu, mut answer| {
+        if selected(apdu, &answer) {
+            let theirs = sim::certificate_by(&Setup::default().ca, &sim::OTHER_IDENTITY_SECRET);
+            show(&mut answer, &theirs);
+        }
+        Some(answer)
+    });
+    refused_as_unproven(&borrowed, "another card's certificate");
+
+    let none = forged(&addr, |apdu, answer| {
+        if !selected(apdu, &answer) {
+            return Some(answer);
+        }
+        let head = if answer[1] == 0x81 { 3 } else { 2 };
+        let rest = &answer[head..answer.len() - 102];
+        let mut told = vec![0xa4];
+        if rest.len() > 0x7f {
+            told.push(0x81);
+        }
+        told.push(rest.len() as u8);
+        told.extend_from_slice(rest);
+        told.extend_from_slice(&[0x90, 0x00]);
+        Some(told)
+    });
+    refused_as_unproven(&none, "no certificate");
+}
+
+#[test]
+fn a_card_not_set_up_proves_its_identity_too() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let holds = Setup::default().identity;
+
+    sim::fresh(&addr).expect("a fresh card");
+    let theirs = sim::certificate_by(&Setup::default().ca, &sim::OTHER_IDENTITY_SECRET);
+    sim::identify(&addr, &theirs, &holds).expect("an identity");
+    refused_as_unproven(&addr, "a counterfeit not set up");
+
+    sim::fresh(&addr).expect("a fresh card");
+    sim::identify(&addr, &sim::certificate(), &holds).expect("an identity");
+    let listed = |link: &str, what: &str| {
+        let card = first_look(link).cards().remove(0);
+        assert!(card.error.is_none(), "{what}: {card:?}");
+        assert!(!card.card.expect(what).initialized, "{what}");
+    };
+    listed(&addr, "a genuine card");
+    listed(&forged(&addr, refusing), "one that refuses the handshake");
+    listed(&forged(&addr, dropping), "one whose link drops");
+
+    let k = first_look(&addr);
+    admin(
+        &k,
+        "initialize",
+        serde_json::json!({"newPin":PIN,"puk":PUK}),
+    );
+    assert_eq!(tries(&k), (Some(3), Some(5)), "set up after that handshake");
+}
+
+#[test]
+fn a_handshake_answer_that_proves_nothing_refuses_the_card() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let _k = rig(&addr, &Setup::default());
+    let spoiled: [(&str, Forgery); 4] = [
+        ("a signature that is not the card's", |apdu, mut answer| {
+            if opened(apdu, &answer) {
+                let last = answer.len() - 3;
+                answer[last] ^= 1;
+            }
+            Some(answer)
+        }),
+        ("a signature that doesn't parse", |apdu, mut answer| {
+            if opened(apdu, &answer) {
+                answer[65] = 0x31;
+            }
+            Some(answer)
+        }),
+        ("a session key that doesn't parse", |apdu, mut answer| {
+            if opened(apdu, &answer) {
+                answer[0] = 0x05;
+            }
+            Some(answer)
+        }),
+        ("an answer too short for both", |apdu, answer| {
+            Some(if opened(apdu, &answer) {
+                [&answer[..10], &[0x90, 0x00]].concat()
+            } else {
+                answer
+            })
+        }),
+    ];
+    for (what, forge) in spoiled {
+        refused_as_unproven(&forged(&addr, forge), what);
+    }
+}
+
+#[test]
+fn a_3x_card_tells_its_tries_while_paired() {
+    let Some(addr) = named("KEYCARD_SIMULATOR_V3") else {
+        return;
+    };
+    let _turn = turn_v3();
+    let k = rig(&addr, &Setup::default());
+    assert_eq!(tries(&k), (None, None), "no secure channel yet");
+    k.pair(PairRequest {
+        reader: None,
+        pairing_password: Secret::new(Setup::default().pairing_password),
+    })
+    .expect("paired");
+    its_tries_follow_each_session(&k);
+    let slot = admin(&k, "status", serde_json::json!({}))["pairingSlot"].clone();
+    admin(
+        &k,
+        "unpair",
+        serde_json::json!({"pin":"234567","slot":slot}),
+    );
+    assert_eq!(tries(&k), (None, None), "no secure channel any more");
 }
 
 #[test]
@@ -442,6 +756,7 @@ fn a_3x_card_is_paired_once_then_signs() {
     assert!(e.contains("4.0"), "taproot needs applet 4.0: {e}");
     let got = add(&k, vec![Family::Evm, Family::Bitcoin], Chain::Test);
     assert_eq!(got.len(), 2);
+    its_tries_follow_a_signature(&mut k, &got[0], PIN);
     conformance::run(
         &mut k,
         &Fixture {
@@ -511,6 +826,126 @@ fn a_card_keycard_did_not_sign_is_used_only_once_the_person_trusts_it() {
     let other = k.cards().remove(0);
     assert!(other.card.is_none(), "{other:?}");
     assert!(other.untrusted.is_some() && other.untrusted != Some(identity));
+}
+
+#[test]
+fn a_card_that_does_not_prove_its_identity_is_not_trusted() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    let not_trusted = |link: &str, what: &str| {
+        let k = first_look(link);
+        let identity = k.cards().remove(0).untrusted.expect(what);
+        let refusal = k
+            .trust_card(TrustRequest {
+                reader: None,
+                identity: identity.clone(),
+            })
+            .expect_err(what);
+        let card = k.cards().remove(0);
+        assert_eq!(
+            card.untrusted.as_ref(),
+            Some(&identity),
+            "{what}: still to trust"
+        );
+        assert!(!k.forget_card(&identity).unwrap(), "{what}: no trust kept");
+        refusal.message
+    };
+
+    sim::fresh(&addr).expect("a fresh card");
+    let theirs = sim::certificate_by(&sim::OTHER_CA_SECRET, &sim::OTHER_IDENTITY_SECRET);
+    sim::identify(&addr, &theirs, &Setup::default().identity).expect("an identity");
+    let counterfeit = "one whose certificate names a key it doesn't hold";
+    assert_eq!(not_trusted(&addr, counterfeit), UNPROVEN);
+
+    let unsigned = Setup {
+        ca: sim::OTHER_CA_SECRET,
+        identity: sim::OTHER_IDENTITY_SECRET,
+        ..Setup::default()
+    };
+    let _k = rig(&addr, &unsigned);
+    for (what, forge) in [
+        ("one that refuses the handshake", refusing as Forgery),
+        ("one whose link drops", dropping),
+    ] {
+        assert_ne!(not_trusted(&forged(&addr, forge), what), UNPROVEN, "{what}");
+    }
+}
+
+#[test]
+fn no_card_is_trusted_in_the_place_of_the_one_refused() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    static SWAPPED: AtomicBool = AtomicBool::new(false);
+    fn unsigned_for(identity: &[u8; 32]) -> [u8; 98] {
+        sim::certificate_by(&sim::OTHER_CA_SECRET, identity)
+    }
+    /// A card refused at its first SELECT, then one whose SELECT answers `next`.
+    fn swapped(apdu: &[u8], mut answer: Vec<u8>, next: fn(Vec<u8>) -> Vec<u8>) -> Vec<u8> {
+        if !selected(apdu, &answer) {
+            return answer;
+        }
+        if SWAPPED.swap(true, Ordering::SeqCst) {
+            return next(answer);
+        }
+        show(&mut answer, &unsigned_for(&sim::OTHER_IDENTITY_SECRET));
+        answer
+    }
+    let _k = rig(&addr, &Setup::default());
+    let swaps: [(&str, Forgery); 3] = [
+        ("a genuine card took its place", |apdu, answer| {
+            Some(swapped(apdu, answer, |genuine| genuine))
+        }),
+        (
+            "another card Keycard didn't sign took its place",
+            |apdu, answer| {
+                Some(swapped(apdu, answer, |mut other| {
+                    show(&mut other, &unsigned_for(&[0x3c; 32]));
+                    other
+                }))
+            },
+        ),
+        (
+            "a card that is no Keycard took its place",
+            |apdu, answer| Some(swapped(apdu, answer, |_| vec![0x6a, 0x82])),
+        ),
+    ];
+    for (what, forge) in swaps {
+        SWAPPED.store(false, Ordering::SeqCst);
+        let k = first_look(&forged(&addr, forge));
+        let identity = k.cards().remove(0).untrusted.expect("refused at first");
+        let refusal = k
+            .trust_card(TrustRequest {
+                reader: None,
+                identity: identity.clone(),
+            })
+            .expect_err(what);
+        assert_eq!(refusal.code, ErrorCode::Invalid, "{what}: {refusal:?}");
+        assert!(!k.forget_card(&identity).unwrap(), "{what}: no trust kept");
+    }
+}
+
+#[test]
+fn a_card_not_set_up_is_trusted_once_it_proves_its_identity() {
+    let Some(addr) = simulator() else { return };
+    let _turn = turn();
+    sim::fresh(&addr).expect("a fresh card");
+    let its_own = sim::certificate_by(&sim::OTHER_CA_SECRET, &sim::OTHER_IDENTITY_SECRET);
+    sim::identify(&addr, &its_own, &sim::OTHER_IDENTITY_SECRET).expect("an identity");
+    let k = first_look(&addr);
+    let identity = k.cards().remove(0).untrusted.expect("refused at first");
+    k.trust_card(TrustRequest {
+        reader: None,
+        identity,
+    })
+    .expect("trusted");
+    let info = k.cards().remove(0).card.expect("listed once trusted");
+    assert!(!info.initialized && info.trusted_by_person, "{info:?}");
+    admin(
+        &k,
+        "initialize",
+        serde_json::json!({"newPin":PIN,"puk":PUK}),
+    );
+    assert_eq!(tries(&k), (Some(3), Some(5)), "set up once trusted");
 }
 
 #[test]
@@ -956,6 +1391,11 @@ fn default_pairing_waits_for_store_and_survives_restart() {
     std::fs::create_dir_all(&dir).unwrap();
     k.set_store(Store::open(&dir).unwrap());
     assert!(k.cards()[0].paired);
+    assert_eq!(
+        tries(&k),
+        (Some(3), Some(5)),
+        "read in the session that paired it"
+    );
     let before = admin(&k, "status", serde_json::json!({}))["freePairingSlots"].clone();
     for _ in 0..5 {
         k.refresh();
@@ -975,6 +1415,7 @@ fn default_pairing_waits_for_store_and_survives_restart() {
     );
     k.set_store(Store::open(&dir).unwrap());
     assert!(k.cards()[0].paired);
+    assert_eq!(tries(&k), (Some(3), Some(5)), "read with the saved pairing");
     let status = admin(&k, "status", serde_json::json!({}));
     assert_eq!(
         status["freePairingSlots"], before,

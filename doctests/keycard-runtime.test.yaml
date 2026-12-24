@@ -100,13 +100,15 @@ sections:
           - '\"collects\":\"pin\"'
           - '\"requestKinds\":[\"hash\"]'
       - title: "The card is in its reader"
-        text: "SELECT tells this much before any PIN: a 4.0 card proves its identity, a 3.x one needs pairing."
+        text: "The card tells this much before any PIN: a 4.0 card proves its identity, a 3.x one needs pairing. The PIN's and the PUK's tries left come over its secure channel."
         run: "./logos/bin/logosctl --config-dir ./session call keycard_module cards"
         code_block: "logosctl call keycard_module cards"
         expect_contains:
           - '\"reader\":\"Keycard simulator\"'
           - '\"version\":\"4.0\"'
           - '\"secureChannel\":2'
+          - '\"pinRetries\":3'
+          - '\"pukRetries\":5'
           - '\"taproot\":true'
 
   - title: "Offer its accounts"

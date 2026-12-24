@@ -221,7 +221,7 @@ pub struct Added {
     pub error: Option<String>,
 }
 
-/// A reader holding a card, and what its SELECT told.
+/// A reader holding a card, and what the card told before any PIN.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Present {
@@ -553,7 +553,7 @@ impl Shared {
         })
     }
 
-    /// SELECT the card and, once persistence is ready, pair a new 3.x card if possible.
+    /// Runs on insertion and after each session, so `cards` stays fresh without the person.
     fn probe(&self, slot: &crate::link::Slot) -> Present {
         let looked = self
             .readers
@@ -565,7 +565,27 @@ impl Shared {
                 let error = self.pair_default(&mut c).err().map(|e| {
                     format!("Automatic pairing could not complete: {e}. Pair this card manually.")
                 });
-                (Some(c.info()), error, None)
+                let mut info = c.info();
+                let read = if info.initialized {
+                    self.open_channel(&mut c)
+                        .and_then(|()| c.status())
+                        .map(Some)
+                } else if info.secure_channel == 2 {
+                    c.prove().map(|()| None)
+                } else {
+                    Ok(None)
+                };
+                match read {
+                    Ok(status) => {
+                        if let Some(status) = status {
+                            info.pin_retries = Some(status.pin_retry_count());
+                            info.puk_retries = Some(status.puk_retry_count());
+                        }
+                        (Some(info), error, None)
+                    }
+                    Err(e @ CardError::Unproven) => (None, Some(e.to_string()), None),
+                    Err(_) => (Some(info), error, None),
+                }
             }
             Err(CardError::Untrusted(identity)) => {
                 (None, Some(CardError::Untrusted(None).to_string()), identity)
@@ -642,8 +662,7 @@ impl Shared {
         }
     }
 
-    /// A session may change what the card's SELECT says, its pairing or its PIN tries, while the
-    /// reader's epoch stays: read it again at the next look.
+    /// A session may change what the card tells while the reader's epoch stays: read it again.
     fn reread(&self, reader: &str) {
         for p in lock(&self.cards).iter_mut().filter(|p| p.reader == reader) {
             p.epoch = None;
@@ -699,6 +718,15 @@ impl Shared {
         }
     }
 
+    fn open_channel(&self, card: &mut Card) -> Result<(), CardError> {
+        let pairing = card
+            .info()
+            .instance_uid
+            .as_deref()
+            .and_then(|uid| lock(&self.store).pairing(uid));
+        card.open(pairing)
+    }
+
     /// Select the card in `reader` and open its secure channel.
     fn open(&self, reader: &str) -> Result<Card, CardError> {
         let channel = self
@@ -706,12 +734,7 @@ impl Shared {
             .connect(reader, false)
             .map_err(CardError::Link)?;
         let mut card = Card::select(channel, self.readers.trusted_cas(), self.trusted())?;
-        let pairing = card
-            .info()
-            .instance_uid
-            .as_deref()
-            .and_then(|uid| lock(&self.store).pairing(uid));
-        card.open(pairing)?;
+        self.open_channel(&mut card)?;
         Ok(card)
     }
 
@@ -1070,7 +1093,7 @@ impl KeycardSigner {
         self.s.events.accounts_changed(count);
     }
 
-    /// The readers holding a card, and what each card's SELECT told.
+    /// The readers holding a card, and what each card told before any PIN.
     pub fn cards(&self) -> Vec<Present> {
         self.s.refresh_if_idle();
         lock(&self.s.cards).clone()
@@ -1555,18 +1578,25 @@ impl KeycardSigner {
             .put_pairing(&uid, &pairing)
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         drop(card);
-        drop(_hold);
         self.s.reread(&reader);
+        drop(_hold);
         self.s.refresh_cards();
         Ok(())
     }
 
     /// Trust a 4.0 card Keycard didn't sign, as the person decides in the Keycard app: from now
-    /// on it is used like a genuine one. Only a card in a reader now, refused with this identity,
-    /// can be trusted; any other card Keycard didn't sign is still refused.
+    /// on it is used like a genuine one. Only a card in a reader now, refused with this identity
+    /// and proving it holds it, can be trusted; any other card Keycard didn't sign is still
+    /// refused.
     pub fn trust_card(&self, req: TrustRequest) -> Result<(), SignerError> {
         self.s.refresh_if_idle();
         let identity = req.identity.trim().to_ascii_lowercase();
+        let absent = || {
+            err(
+                ErrorCode::Invalid,
+                "no card refused with this identity is in a reader",
+            )
+        };
         let reader = lock(&self.s.cards)
             .iter()
             .find(|p| {
@@ -1574,16 +1604,35 @@ impl KeycardSigner {
                     && req.reader.as_deref().is_none_or(|r| r == p.reader)
             })
             .map(|p| p.reader.clone())
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::Invalid,
-                    "no card refused with this identity is in a reader",
-                )
+            .ok_or_else(absent)?;
+        let hold = self.s.hold()?;
+        let mut trusted = self.s.trusted();
+        trusted.extend(
+            hex::decode(&identity)
+                .ok()
+                .and_then(|key| <[u8; 33]>::try_from(key).ok()),
+        );
+        let channel = self
+            .s
+            .readers
+            .connect(&reader, false)
+            .map_err(|e| card_error(CardError::Link(e)))?;
+        let mut card =
+            Card::select(channel, self.s.readers.trusted_cas(), trusted).map_err(|e| match e {
+                CardError::Untrusted(_) | CardError::NotKeycard => absent(),
+                other => card_error(other),
             })?;
+        if card.info().identity.as_deref() != Some(identity.as_str()) {
+            return Err(absent());
+        }
+        // Kept before the proof, the trust would outlive a card that fails it.
+        card.prove().map_err(card_error)?;
+        drop(card);
         lock(&self.s.store)
             .trust(&identity)
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         self.s.reread(&reader);
+        drop(hold);
         self.s.refresh_cards();
         Ok(())
     }
@@ -1789,6 +1838,7 @@ mod grouping_tests {
             instance_uid: (!v2).then(|| id.into()),
             secure_channel: if v2 { 2 } else { 1 },
             pin_retries: None,
+            puk_retries: None,
             taproot: v2,
             identity: v2.then(|| id.into()),
             trusted_by_person: false,
@@ -2338,6 +2388,29 @@ mod grouping_tests {
     }
 
     #[test]
+    fn trusting_a_card_is_refused_during_an_active_operation() {
+        let identity = format!("02{}", "11".repeat(32));
+        let signer = KeycardSigner::new(Box::new(NoReaders), Store::new(), Box::new(Quiet));
+        *lock(&signer.s.cards) = vec![Present {
+            reader: "reader".into(),
+            epoch: Some(1),
+            card: None,
+            paired: false,
+            error: None,
+            untrusted: Some(identity.clone()),
+        }];
+        let _hold = signer.s.hold().unwrap();
+        let refused = signer
+            .trust_card(TrustRequest {
+                reader: None,
+                identity,
+            })
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Busy, "{refused:?}");
+        assert!(lock(&signer.s.store).trusted().is_empty());
+    }
+
+    #[test]
     fn failed_forget_keeps_the_card_visible_for_retry() {
         let dir = std::env::temp_dir().join(format!("keycard-forget-fail-{}", std::process::id()));
         let mut store = Store::open(&dir).unwrap();
@@ -2366,6 +2439,27 @@ mod grouping_tests {
         assert_eq!(store.cards()[0].name, "Original");
         std::fs::remove_file(dir).unwrap();
     }
+
+    #[test]
+    fn failed_save_does_not_change_the_trusted_cards_in_memory() {
+        let dir = std::env::temp_dir().join(format!("keycard-trust-fail-{}", std::process::id()));
+        let (kept, lost) = (
+            format!("02{}", "11".repeat(32)),
+            format!("03{}", "22".repeat(32)),
+        );
+        let mut store = Store::open(&dir).unwrap();
+        store.trust(&kept).unwrap();
+        let trusted = vec![<[u8; 33]>::try_from(hex::decode(&kept).unwrap()).unwrap()];
+        assert_eq!(store.trusted(), trusted, "trusted");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "not a directory").unwrap();
+        assert!(store.trust(&lost).is_err());
+        assert_eq!(store.trusted(), trusted, "not trusted");
+        assert!(store.untrust(&kept).is_err());
+        assert_eq!(store.trusted(), trusted, "still trusted");
+        std::fs::remove_file(dir).unwrap();
+    }
+
     #[test]
     fn account_names_persist_clear_and_roll_back_on_failed_write() {
         let dir = std::env::temp_dir().join(format!("keycard-account-name-{}", std::process::id()));
