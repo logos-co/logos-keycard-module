@@ -421,6 +421,18 @@ fn show(answer: &mut [u8], certificate: &[u8; 98]) {
     answer[at..at + 98].copy_from_slice(certificate);
 }
 
+/// SELECT's answer with `certificate` attached, where the card sent none.
+fn attach(answer: &[u8], certificate: &[u8; 98]) -> Vec<u8> {
+    let head = if answer[1] == 0x81 { 3 } else { 2 };
+    let mut told = answer[head..answer.len() - 2].to_vec();
+    told.extend_from_slice(&[0x8a, 98]);
+    told.extend_from_slice(certificate);
+    let mut shown = vec![0xa4, 0x81, told.len() as u8];
+    shown.extend(told);
+    shown.extend_from_slice(&[0x90, 0x00]);
+    shown
+}
+
 /// OPEN SECURE CHANNEL's answer from a 4.0 card: its key for the session, then its signature.
 fn opened(apdu: &[u8], answer: &[u8]) -> bool {
     apdu.get(1) == Some(&0x10) && answer.len() > 67 && answer.ends_with(&[0x90, 0x00])
@@ -592,6 +604,38 @@ fn a_handshake_answer_that_proves_nothing_refuses_the_card() {
     ];
     for (what, forge) in spoiled {
         refused_as_unproven(&forged(&addr, forge), what);
+    }
+}
+
+#[test]
+fn a_3x_card_that_shows_a_certificate_is_listed_without_it() {
+    let Some(addr) = named("KEYCARD_SIMULATOR_V3") else {
+        return;
+    };
+    let _turn = turn_v3();
+    let k = rig(&addr, &Setup::default());
+    let own = k.cards().remove(0).card.expect("a Keycard");
+    let shows: [(&str, Forgery); 2] = [
+        ("a genuine card's", |apdu, answer| {
+            Some(if selected(apdu, &answer) {
+                attach(&answer, &sim::certificate())
+            } else {
+                answer
+            })
+        }),
+        ("one Keycard didn't sign", |apdu, answer| {
+            Some(if selected(apdu, &answer) {
+                let theirs =
+                    sim::certificate_by(&sim::OTHER_CA_SECRET, &sim::OTHER_IDENTITY_SECRET);
+                attach(&answer, &theirs)
+            } else {
+                answer
+            })
+        }),
+    ];
+    for (what, forge) in shows {
+        let listed = first_look(&forged(&addr, forge)).cards().remove(0);
+        assert_eq!(listed.card, Some(own.clone()), "{what}: {listed:?}");
     }
 }
 

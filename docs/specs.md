@@ -55,6 +55,11 @@ leaves the card listed. The read for `cards` makes this check on every 4.0 card 
 refused as one Keycard didn't sign, set up or not. Setting a card up starts with the same
 handshake, so the new PIN and PUK are not sent to a card that fails it.
 
+**A certificate nothing checked.** keycard-rs checks the certificate in SELECT's answer only on a
+card that says 4.0 or later and has the secure channel. One that any other card shows there,
+such as a card that says 3.x, is ignored: the card is treated as one that sent none, so its
+`adminId`, `identity` and `trustedByPerson` never come from it.
+
 | Status word | Means | The module answers |
 |---|---|---|
 | `63Cx` | wrong PIN or PUK, `x` tries left | `wrong_secret`, with the tries left |
@@ -249,7 +254,9 @@ The tests check, with `KEYCARD_SIMULATOR` naming a 4.0 card and `KEYCARD_SIMULAT
 - a 4.0 card that shows another card's certificate or none, or whose handshake answer proves
   nothing, is refused and offers no connection, and so is one not set up whose certificate names a
   key it doesn't hold, while one that refuses the handshake or loses the link stays listed, set up
-  or not.
+  or not;
+- a 3.x card whose SELECT answer carries a certificate, a genuine card's or one Keycard didn't
+  sign, is listed as it is without one.
 
 ## By hand, with a Keycard
 

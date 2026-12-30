@@ -172,6 +172,10 @@ impl CardInfo {
 }
 
 fn certificate(info: &ApplicationInfo) -> Option<Certificate> {
+    // keycard-rs checks no other card's certificate: unchecked, it says nothing about the card.
+    if info.app_version() < 0x0400 || !info.has_secure_channel() {
+        return None;
+    }
     Certificate::from_tlv(info.cert_data()?).ok()
 }
 
@@ -458,5 +462,34 @@ mod tests {
         let mut data = vec![0xa0, 0x81, inner.len() as u8];
         data.extend_from_slice(&inner);
         assert_eq!(signed(&data).unwrap().1, vec![7u8; 64]);
+    }
+
+    #[cfg(feature = "simulator")]
+    #[test]
+    fn only_a_certificate_keycard_rs_checked_names_the_card() {
+        use keycard_rs::constants::capability;
+
+        let says = |version: [u8; 2], capabilities: u8| {
+            let mut told = vec![0x02, 2, version[0], version[1], 0x8c, 1, 0x13, 0x8e, 0];
+            told.extend_from_slice(&[0x8d, 1, capabilities, 0x8a, 98]);
+            told.extend_from_slice(&crate::sim::certificate());
+            let mut answer = vec![0xa4, told.len() as u8];
+            answer.extend(told);
+            CardInfo::of(&ApplicationInfo::from_tlv(&answer).unwrap(), false)
+        };
+        let checked = says([4, 0], capability::ALL);
+        assert!(checked.identity.is_some() && checked.admin_id.starts_with("identity:"));
+        for (what, info) in [
+            ("a card that says 3.x", says([3, 2], capability::ALL)),
+            (
+                "one with no secure channel",
+                says([4, 0], capability::ALL & !capability::SECURE_CHANNEL),
+            ),
+        ] {
+            assert!(
+                info.identity.is_none() && !info.admin_id.starts_with("identity:"),
+                "{what}: {info:?}"
+            );
+        }
     }
 }
