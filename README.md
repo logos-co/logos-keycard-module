@@ -13,7 +13,9 @@ card, and the PIN only passes through; a 3.x card's pairing is the one secret th
   `change_pin`, `unblock_pin`, `trust_card`, `forget_card`.
 
 A 4.0 card whose identity Keycard didn't sign is refused, unless the person trusts that one card in
-the Keycard app, after a warning that a counterfeit could keep their PIN or their keys.
+the Keycard app, after a warning that a counterfeit could keep their PIN or their keys. One whose
+answer to the secure channel's handshake doesn't prove it holds that identity's key is refused
+outright.
 
 Cards have persistent local names and their accounts are grouped by card. Applet 3.x uses its
 instance UID; 4.0 uses its identity public key. The wallet key UID is separate: cards containing

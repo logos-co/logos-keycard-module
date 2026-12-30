@@ -486,27 +486,32 @@ impl Store {
 
     pub fn trust(&mut self, identity: &str) -> std::io::Result<()> {
         let identity = identity.trim().to_ascii_lowercase();
-        if !self.trusted.contains(&identity) {
-            self.trusted.push(identity);
+        let mut next = self.trusted.clone();
+        if !next.contains(&identity) {
+            next.push(identity);
         }
-        self.save_trusted()
+        self.save_trusted(next)
     }
 
     /// Whether the card was trusted, saved.
     pub fn untrust(&mut self, identity: &str) -> std::io::Result<bool> {
         let identity = identity.trim().to_ascii_lowercase();
-        let before = self.trusted.len();
-        self.trusted.retain(|t| *t != identity);
-        self.save_trusted()?;
-        Ok(self.trusted.len() != before)
+        let mut next = self.trusted.clone();
+        next.retain(|t| *t != identity);
+        let was_trusted = next.len() != self.trusted.len();
+        self.save_trusted(next)?;
+        Ok(was_trusted)
     }
 
-    fn save_trusted(&self) -> std::io::Result<()> {
-        let Some(dir) = &self.dir else { return Ok(()) };
-        let body = serde_json::to_vec_pretty(&Trusted {
-            cards: self.trusted.clone(),
-        })?;
-        write(&dir.join("trusted_cards.json"), &body)
+    fn save_trusted(&mut self, next: Vec<String>) -> std::io::Result<()> {
+        if let Some(dir) = &self.dir {
+            let body = serde_json::to_vec_pretty(&Trusted {
+                cards: next.clone(),
+            })?;
+            write(&dir.join("trusted_cards.json"), &body)?;
+        }
+        self.trusted = next;
+        Ok(())
     }
 
     /// Each readable seed's accounts, sealed under its key, or kept in memory until it comes.

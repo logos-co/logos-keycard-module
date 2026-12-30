@@ -41,7 +41,7 @@ pub trait KeycardModule: Send + Sync + 'static {
 
     // ── the Keycard's app ────────────────────────────────────────────────
     /// The readers holding a card, and what each card tells before its PIN:
-    /// `{ ok, cards: [{ reader, version?, initialized?, keyUid?, secureChannel?, pinRetries?, taproot?, identity?, trustedByPerson?, paired, error?, untrusted? }] }`.
+    /// `{ ok, cards: [{ reader, version?, adminId?, capabilities?, freePairingSlots?, initialized?, keyUid?, instanceUid?, secureChannel?, pinRetries?, pukRetries?, taproot?, identity?, trustedByPerson?, paired, error?, untrusted? }] }`.
     fn cards(&self) -> String;
     /// Every connected reader, empty or not, and why there may be none:
     /// `{ ok, readers: [{ reader, card }], service, os: { platform, id, idLike, ostree } }`. `service` is
@@ -75,8 +75,8 @@ pub trait KeycardModule: Send + Sync + 'static {
     fn change_pin(&self, params_json: String) -> String;
     /// Set a new PIN with the PUK: `{ reader?, puk, newPin }` → `{ ok }`.
     fn unblock_pin(&self, params_json: String) -> String;
-    /// Trust a 4.0 card Keycard didn't sign, by the identity `cards` shows as `untrusted`:
-    /// `{ reader?, identity }` → `{ ok }`.
+    /// Trust a 4.0 card Keycard didn't sign, by the identity `cards` shows as `untrusted`, once
+    /// the card proves it holds it: `{ reader?, identity }` → `{ ok }`.
     fn trust_card(&self, params_json: String) -> String;
     /// Stop trusting such a card: `{ ok, removed }`.
     fn forget_card(&self, identity: String) -> String;

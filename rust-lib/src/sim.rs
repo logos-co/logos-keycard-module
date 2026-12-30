@@ -106,9 +106,9 @@ pub fn certificate_by(ca: &[u8; 32], identity: &[u8; 32]) -> [u8; 98] {
     cert
 }
 
-/// Give the card its identity if it has none, set it up and load the key, as far as each is
-/// still missing.
-pub fn personalize(addr: &str, setup: &Setup) -> Result<(), String> {
+/// Give a 4.0 card that has none its identity: `certificate`, and the key it signs with. A
+/// genuine card's certificate names that key; a counterfeit shows another card's.
+pub fn identify(addr: &str, certificate: &[u8; 98], key: &[u8; 32]) -> Result<(), String> {
     let mut raw = TcpLink::connect(addr).map_err(io)?;
     let select = |aid: &[u8]| {
         let mut c = vec![0x00, 0xa4, 0x04, 0x00, aid.len() as u8];
@@ -126,14 +126,24 @@ pub fn personalize(addr: &str, setup: &Setup) -> Result<(), String> {
             return Err(format!("selecting the identity applet: {}", hex::encode(r)));
         }
         let mut store = vec![0x80, 0xe2, 0x00, 0x00, 130];
-        store.extend_from_slice(&certificate_by(&setup.ca, &setup.identity));
-        store.extend_from_slice(&setup.identity);
+        store.extend_from_slice(certificate);
+        store.extend_from_slice(key);
         let r = raw.exchange(&store).map_err(io)?;
         if r != [0x90, 0x00] {
             return Err(format!("storing the identity: {}", hex::encode(r)));
         }
     }
-    drop(raw);
+    Ok(())
+}
+
+/// Give the card its identity if it has none, set it up and load the key, as far as each is
+/// still missing.
+pub fn personalize(addr: &str, setup: &Setup) -> Result<(), String> {
+    identify(
+        addr,
+        &certificate_by(&setup.ca, &setup.identity),
+        &setup.identity,
+    )?;
 
     let ca = SecretKey::from_slice(&setup.ca)
         .map_err(io)?

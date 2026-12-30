@@ -4,9 +4,9 @@
 use std::str::FromStr;
 
 use bitcoin::secp256k1::{ecdsa, schnorr, PublicKey};
-use keycard_rs::constants::{export_key_p2, sign_p2};
+use keycard_rs::constants::{export_key_p2, get_status_p1, sign_p2};
 use keycard_rs::parsing::key_path::KeyPath;
-use keycard_rs::parsing::{ApplicationInfo, Bip32KeyPair, Certificate};
+use keycard_rs::parsing::{ApplicationInfo, ApplicationStatus, Bip32KeyPair, Certificate};
 use keycard_rs::{ApduResponse, KeycardCommandSet, Pairing, SecureChannelVersion};
 use serde::Serialize;
 
@@ -19,6 +19,8 @@ pub enum CardError {
     NotKeycard,
     /// A 4.0 card whose identity no trusted CA signed, nor the person trusted: its identity key.
     Untrusted(Option<String>),
+    /// A 4.0 card whose secure channel didn't prove it holds the identity key of its certificate.
+    Unproven,
     NotInitialized,
     /// Initialised, but holding no key yet.
     NoKey,
@@ -44,6 +46,9 @@ impl std::fmt::Display for CardError {
             CardError::NotKeycard => f.write_str("this card is not a Keycard"),
             CardError::Untrusted(_) => {
                 f.write_str("this card's identity is not signed by Keycard: it may not be genuine")
+            }
+            CardError::Unproven => {
+                f.write_str("this card did not prove its identity: it may not be genuine")
             }
             CardError::NotInitialized => f.write_str(
                 "this Keycard is not set up yet: open Card administration to set its PIN",
@@ -86,7 +91,7 @@ fn ok(r: &ApduResponse) -> Result<()> {
     }
 }
 
-/// What SELECT tells, before any secret: nothing in it is secret either.
+/// What a card tells before any secret: nothing in it is secret either.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardInfo {
@@ -105,9 +110,12 @@ pub struct CardInfo {
     pub instance_uid: Option<String>,
     /// 1 for a 3.x card, which needs pairing; 2 for a 4.0 card, which proves its identity.
     pub secure_channel: u8,
-    /// Only a 4.0 card says before its PIN.
+    /// Absent when the card can't say: not set up, or a 3.x card whose channel doesn't open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pin_retries: Option<u8>,
+    /// Only the secure channel tells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub puk_retries: Option<u8>,
     /// BIP340 signing, taproot's, needs applet 4.0.
     pub taproot: bool,
     /// A 4.0 card's identity key, compressed, hex, from its certificate.
@@ -153,7 +161,9 @@ impl CardInfo {
             key_uid: info.has_master_key().then(|| hex::encode(info.key_uid())),
             instance_uid: info.instance_uid().map(hex::encode),
             secure_channel: if v2 { 2 } else { 1 },
-            pin_retries: info.pin_retries(),
+            // A 4.0 card not set up has no PIN, yet its SELECT reads as no tries left.
+            pin_retries: info.pin_retries().filter(|_| info.is_initialized()),
+            puk_retries: None,
             taproot: v2,
             identity: certificate(info).map(|c| hex::encode(c.ident_pub())),
             trusted_by_person,
@@ -162,6 +172,10 @@ impl CardInfo {
 }
 
 fn certificate(info: &ApplicationInfo) -> Option<Certificate> {
+    // keycard-rs checks no other card's certificate: unchecked, it says nothing about the card.
+    if info.app_version() < 0x0400 || !info.has_secure_channel() {
+        return None;
+    }
     Certificate::from_tlv(info.cert_data()?).ok()
 }
 
@@ -227,7 +241,21 @@ impl Card {
                     other => other,
                 });
         }
-        self.cmd.auto_open_secure_channel().map_err(link)
+        self.prove()
+    }
+
+    /// A 4.0 card's handshake, which it answers before it is set up too: the secure channel opens
+    /// only if the card proves its identity.
+    pub fn prove(&mut self) -> Result<()> {
+        self.cmd.auto_open_secure_channel().map_err(|e| match e {
+            // How keycard-rs reports an answer that fails its check; a failed link is `Io`.
+            keycard_rs::Error::Protocol(_) => CardError::Unproven,
+            // The host's failing RNG has this kind too: told by its text, it stays a link error.
+            keycard_rs::Error::Crypto(m) if m != "Failed to generate ephemeral secret" => {
+                CardError::Unproven
+            }
+            other => link(other),
+        })
     }
 
     /// Pair a 3.x card with its pairing password, for this module to keep.
@@ -250,6 +278,17 @@ impl Card {
             .pairing()
             .cloned()
             .ok_or_else(|| CardError::Link("pairing returned nothing".into()))
+    }
+
+    /// GET STATUS: needs the secure channel, not the PIN.
+    pub fn status(&mut self) -> Result<ApplicationStatus> {
+        let r = self
+            .cmd
+            .get_status(get_status_p1::APPLICATION)
+            .map_err(link)?;
+        ok(&r)?;
+        ApplicationStatus::from_tlv(r.data())
+            .map_err(|_| CardError::Link("Invalid card status".into()))
     }
 
     pub fn verify_pin(&mut self, pin: &str) -> Result<()> {
@@ -423,5 +462,34 @@ mod tests {
         let mut data = vec![0xa0, 0x81, inner.len() as u8];
         data.extend_from_slice(&inner);
         assert_eq!(signed(&data).unwrap().1, vec![7u8; 64]);
+    }
+
+    #[cfg(feature = "simulator")]
+    #[test]
+    fn only_a_certificate_keycard_rs_checked_names_the_card() {
+        use keycard_rs::constants::capability;
+
+        let says = |version: [u8; 2], capabilities: u8| {
+            let mut told = vec![0x02, 2, version[0], version[1], 0x8c, 1, 0x13, 0x8e, 0];
+            told.extend_from_slice(&[0x8d, 1, capabilities, 0x8a, 98]);
+            told.extend_from_slice(&crate::sim::certificate());
+            let mut answer = vec![0xa4, told.len() as u8];
+            answer.extend(told);
+            CardInfo::of(&ApplicationInfo::from_tlv(&answer).unwrap(), false)
+        };
+        let checked = says([4, 0], capability::ALL);
+        assert!(checked.identity.is_some() && checked.admin_id.starts_with("identity:"));
+        for (what, info) in [
+            ("a card that says 3.x", says([3, 2], capability::ALL)),
+            (
+                "one with no secure channel",
+                says([4, 0], capability::ALL & !capability::SECURE_CHANNEL),
+            ),
+        ] {
+            assert!(
+                info.identity.is_none() && !info.admin_id.starts_with("identity:"),
+                "{what}: {info:?}"
+            );
+        }
     }
 }
